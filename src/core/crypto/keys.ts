@@ -1,0 +1,225 @@
+import { hkdf } from "@noble/hashes/hkdf.js";
+import { pbkdf2Async } from "@noble/hashes/pbkdf2.js";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
+import { AESEncryptionKey, AESSealedData, aesDecryptAsync, aesEncryptAsync, getRandomBytes } from "expo-crypto";
+import * as SecureStore from "expo-secure-store";
+
+import { argon2id, hardwareKeyLevel, hardwareKeyMix } from "../../../modules/vault-native";
+
+/**
+ * Which key derivation made a vault's keys. Recorded next to each wrapped key on disk.
+ *
+ * - 3 (passcodes, since Nov 25 2026): v2's Argon2id, then the phone's hardware key (Secure Enclave /
+ *   StrongBox / TEE, modules/vault-native). Every passcode-wrapped key is written with it.
+ * - 2: Argon2id, native. Recovery phrases use it. A passcode vault on v2 (made before v3, or on a
+ *   phone with no hardware key) is moved to v3 the next time it's opened with its passcode.
+ * - 1: PBKDF2-HMAC-SHA256 in JS, 4,000 rounds. Only read, to open vaults made before v2; a v1 vault is
+ *   moved to the current derivation the next time it's opened (src/features/vault/session.ts).
+ */
+export type KdfVersion = 1 | 2 | 3;
+
+/**
+ * Key material for one vault, derived from a passcode (or recovery phrase) plus this device's secret.
+ *
+ * - `wrapKey` encrypts ("wraps") the vault's random master key.
+ * - `locator` names the vault's folder on disk. It comes from the same derivation, so the app
+ *   can only find a vault by knowing its passcode: there is no list of vaults anywhere.
+ */
+export type DerivedSecrets = { wrapKey: AESEncryptionKey; locator: string; kdf: KdfVersion };
+
+// Argon2id, RFC 9106. A 6-digit passcode has only a million values, so a slow hash can't make it strong on
+// its own. The real protection is that guesses can only be tested on this phone: v3 needs the phone's
+// hardware key for every guess (bindToHardware), and every version needs the device secret below, which
+// never leaves this phone's Keychain / Keystore. The cost matters for each guess that is made: it has to
+// fill 128 MiB of memory four times over, and needing that much memory per guess is what keeps it slow on
+// the graphics cards attackers use, not just on phones. 4 lanes, one thread each. Measured 106 ms on an
+// M1 Pro (simulator); lanes on a phone's efficiency cores run several times slower, so roughly 0.5–1 s on
+// a mid-range phone. Changing these values means a new KdfVersion.
+export const KDF_V2_PARAMS = { iterations: 4, memoryKiB: 128 * 1024, parallelism: 4, length: 64 } as const;
+// v1, kept only to open vaults made before v2. Light, because it ran in JS.
+const KDF_V1_PBKDF2_ROUNDS = 4_000;
+
+const DEVICE_SECRET_KEY = "cloakpix.device-secret.v1";
+const secureOptions = { keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY };
+
+let deviceSecret: Uint8Array | null = null;
+
+/** 32 random bytes created on first use and kept in the Keychain / Keystore (this device only). */
+async function getDeviceSecret(): Promise<Uint8Array> {
+  if (deviceSecret) return deviceSecret;
+  const stored = await SecureStore.getItemAsync(DEVICE_SECRET_KEY, secureOptions);
+  if (stored) {
+    deviceSecret = hexToBytes(stored);
+  } else {
+    deviceSecret = getRandomBytes(32);
+    await SecureStore.setItemAsync(DEVICE_SECRET_KEY, bytesToHex(deviceSecret), secureOptions);
+  }
+  return deviceSecret;
+}
+
+export async function forgetDeviceSecret() {
+  deviceSecret = null;
+  await SecureStore.deleteItemAsync(DEVICE_SECRET_KEY, secureOptions);
+}
+
+/** The slow part: Argon2id (v2, and the first step of v3) or v1's PBKDF2. 64 bytes. */
+async function stretch(secret: string, purpose: "passcode" | "recovery", kdf: 1 | 2): Promise<Uint8Array> {
+  const device = await getDeviceSecret();
+  const salt = concatBytes(device, utf8ToBytes(`cloakpix:${purpose}:v${kdf}`));
+  return kdf === 2
+    ? argon2id(utf8ToBytes(secret), salt, KDF_V2_PARAMS)
+    : pbkdf2Async(sha256, utf8ToBytes(secret), salt, { c: KDF_V1_PBKDF2_ROUNDS, dkLen: 64, asyncTick: 16 });
+}
+
+/**
+ * v3's step after Argon2id. The Argon2id output goes through this phone's hardware key, which never
+ * leaves the Secure Enclave / StrongBox / TEE, and both are hashed together (HKDF-SHA256). Without the
+ * chip's answer the result can't be worked out, so a passcode guess can only be tested on this phone,
+ * one at a time, even by someone holding a full copy of its storage and the device secret.
+ */
+async function bindToHardware(stretched: Uint8Array): Promise<Uint8Array> {
+  const chip = await hardwareKeyMix(stretched);
+  const ikm = concatBytes(stretched, chip);
+  const out = hkdf(sha256, ikm, utf8ToBytes("cloakpix:passcode:v3"), utf8ToBytes("wrap-key+locator"), 64);
+  ikm.fill(0);
+  chip.fill(0);
+  return out;
+}
+
+/** Splits 64 bytes of key material into the wrapping key and the folder name, then wipes them. */
+async function secretsFrom(out: Uint8Array, kdf: KdfVersion): Promise<DerivedSecrets> {
+  const wrapKey = await AESEncryptionKey.import(out.slice(0, 32));
+  const locator = bytesToHex(sha256(out.slice(32))).slice(0, 32);
+  out.fill(0);
+  return { wrapKey, locator, kdf };
+}
+
+let passcodeKdf: 2 | 3 | null = null;
+
+/** The derivation passcodes are written with: v3 wherever the phone has a hardware key (every iPhone and Android phone), else v2. */
+export async function currentPasscodeKdf(): Promise<2 | 3> {
+  passcodeKdf ??= (await hardwareKeyLevel()) ? 3 : 2;
+  return passcodeKdf;
+}
+
+/**
+ * A passcode's keys: the current derivation first, then each version in `older` that's below it,
+ * newest first, for finding vaults made before the current one. Only the first is ever written.
+ * v2 comes free with v3 (they share the Argon2id run); v1 is its own, lighter run.
+ */
+export async function deriveFromPasscode(passcode: string, older: readonly KdfVersion[] = []): Promise<[DerivedSecrets, ...DerivedSecrets[]]> {
+  const current = await currentPasscodeKdf();
+  const versions = [current, ...[...new Set(older)].filter((v) => v < current).sort((a, b) => b - a)];
+  const argon = await stretch(passcode, "passcode", 2);
+  const keys: DerivedSecrets[] = [];
+  for (const kdf of versions) {
+    if (kdf === 3) keys.push(await secretsFrom(await bindToHardware(argon), 3));
+    else if (kdf === 2) keys.push(await secretsFrom(argon.slice(), 2));
+    else keys.push(await secretsFrom(await stretch(passcode, "passcode", 1), 1));
+  }
+  argon.fill(0);
+  return keys as [DerivedSecrets, ...DerivedSecrets[]];
+}
+
+/**
+ * Recovery phrases stay on v2: their 99 bits can't be guessed anyway, and leaving the hardware key out
+ * means the phrase still opens the vault if that key is ever lost. Everything written uses this.
+ */
+export const deriveFromRecoveryPhrase = async (words: string[]) => secretsFrom(await stretch(normalizePhrase(words), "recovery", 2), 2);
+
+/** The v1 derivation, only for finding recovery files made before v2. Never used to write. */
+export const deriveLegacyFromRecoveryPhrase = async (words: string[]) => secretsFrom(await stretch(normalizePhrase(words), "recovery", 1), 1);
+
+export function normalizePhrase(words: string[]) {
+  return words.map((w) => w.trim().toLowerCase()).filter(Boolean).join(" ");
+}
+
+/** A fresh random 256-bit master key for a new vault. */
+export async function newMasterKey() {
+  return AESEncryptionKey.generate();
+}
+
+/**
+ * Every item (photo, video, file) gets its own random 256-bit key. It's stored only wrapped by the
+ * vault's master key, bound to the item's id so a wrapped key can't be moved to another item.
+ */
+export type ItemKey = { key: AESEncryptionKey; wrapped: Uint8Array };
+
+export async function newItemKey(master: AESEncryptionKey, itemId: string): Promise<ItemKey> {
+  const key = await AESEncryptionKey.generate();
+  return { key, wrapped: await seal(await key.bytes(), master, `item-key:${itemId}`) };
+}
+
+/** Throws if the master key is wrong or the wrapped key was changed or belongs to another item. */
+export async function unwrapItemKey(wrapped: Uint8Array, master: AESEncryptionKey, itemId: string): Promise<AESEncryptionKey> {
+  return AESEncryptionKey.import(await open(wrapped, master, `item-key:${itemId}`));
+}
+
+/** AES-256-GCM. Output is nonce ‖ ciphertext ‖ tag. `context` is bound in as additional data. */
+export async function seal(plaintext: Uint8Array, key: AESEncryptionKey, context: string): Promise<Uint8Array> {
+  const sealed = await aesEncryptAsync(plaintext, key, { additionalData: utf8ToBytes(context) });
+  return (await sealed.combined("bytes")) as Uint8Array;
+}
+
+/** Throws if the key is wrong or the data was changed. */
+export async function open(combined: Uint8Array, key: AESEncryptionKey, context: string): Promise<Uint8Array> {
+  const sealed = AESSealedData.fromCombined(combined);
+  return (await aesDecryptAsync(sealed, key, { additionalData: utf8ToBytes(context), output: "bytes" })) as Uint8Array;
+}
+
+export async function wrapMasterKey(master: AESEncryptionKey, wrapKey: AESEncryptionKey): Promise<string> {
+  return bytesToHex(await seal(await master.bytes(), wrapKey, "master-key"));
+}
+
+/** Returns null when the wrapping key is wrong (wrong passcode or phrase). */
+export async function unwrapMasterKey(wrapped: string, wrapKey: AESEncryptionKey): Promise<AESEncryptionKey | null> {
+  try {
+    return await AESEncryptionKey.import(await open(hexToBytes(wrapped), wrapKey, "master-key"));
+  } catch {
+    return null;
+  }
+}
+
+/** HKDF-SHA256 of a vault's master key for one purpose. Only someone holding that master key can work it out. */
+async function fromMasterKey(master: AESEncryptionKey, purpose: string, length: number) {
+  const ikm = (await master.bytes()) as Uint8Array;
+  const out = hkdf(sha256, ikm, utf8ToBytes("cloakpix:vault-subkey:v1"), utf8ToBytes(purpose), length);
+  ikm.fill(0);
+  return out;
+}
+
+/**
+ * Seals an emergency passcode's record (src/features/vault/duress.ts). Derived from the vault's own master
+ * key, so the vault can find its emergency passcode's folder without that passcode, and the record can't be
+ * opened as the vault's index.
+ */
+export async function duressRecordKey(master: AESEncryptionKey) {
+  const bytes = await fromMasterKey(master, "duress-record", 32);
+  const key = await AESEncryptionKey.import(bytes);
+  bytes.fill(0);
+  return key;
+}
+
+/**
+ * Names the vault Face ID was turned on in, without the vault's folder name or key: kept next to the
+ * Face ID switch, it can be checked before Face ID is used (an emergency passcode keeps Face ID only if it
+ * belongs to the vault it opens) and means nothing to anyone without that vault's master key.
+ */
+export async function biometricTag(master: AESEncryptionKey) {
+  return bytesToHex(await fromMasterKey(master, "face-id-tag", 16));
+}
+
+export async function exportKeyHex(key: AESEncryptionKey) {
+  return key.encoded("hex");
+}
+
+export async function importKeyHex(hex: string) {
+  return AESEncryptionKey.import(hex, "hex");
+}
+
+export function randomId() {
+  return bytesToHex(getRandomBytes(12));
+}
+
+export { bytesToHex, hexToBytes, utf8ToBytes };

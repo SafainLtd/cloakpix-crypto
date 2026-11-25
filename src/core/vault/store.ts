@@ -1,0 +1,514 @@
+import { getRandomBytes, type AESEncryptionKey } from "expo-crypto";
+import { Directory, File, FileMode, Paths } from "expo-file-system";
+
+import { bytesToHex, open, randomId, seal, unwrapItemKey, type ItemKey, type KdfVersion } from "@/core/crypto/keys";
+import { excludeFromBackup } from "../../../modules/vault-native";
+
+/**
+ * On-disk layout, inside the app's private Documents folder:
+ *
+ *   vaults/<locator>/key.json    the master key, wrapped by the passcode-derived key
+ *   vaults/<locator>/index.enc   the encrypted list of items and folders
+ *   vaults/<locator>/b/<id>      each item's contents: its own key (wrapped), then 1 MB encrypted chunks
+ *   vaults/<locator>/t/<id>      each item's thumbnail: the same wrapped key, then the encrypted image
+ *   vaults/<locator>/backup.enc  optional: this vault's backup settings (core/vault/backup.ts)
+ *   recovery/<locator>.json      the master key wrapped by the recovery-phrase key, + which vault
+ *
+ * An emergency passcode's folder has the same layout (see writeDuressRecord). A folder with no key.json is
+ * left from a wipe and is deleted in the background (purgeShreddedFolders).
+ *
+ * Locators come from the key derivation, so nothing here can be matched to a passcode without it.
+ * key.json and the recovery files record which derivation (`kdf`, see KdfVersion) made their key;
+ * files from before v2 have none and count as v1.
+ * `vaults/` and `recovery/` are excluded from iCloud and computer backups: without this phone's
+ * device secret the files can't be opened anywhere else.
+ * Decrypted copies (for full-screen viewing and video playback) go to the cache folder and are
+ * deleted when the vault locks.
+ */
+
+const vaultsRoot = () => new Directory(Paths.document, "vaults");
+const recoveryRoot = () => new Directory(Paths.document, "recovery");
+const tempRoot = () => new Directory(Paths.cache, "open");
+const vaultDir = (locator: string) => new Directory(Paths.document, "vaults", locator);
+
+const CHUNK_SIZE = 1024 * 1024;
+// "CPX2": the item's wrapped key, then chunks sealed with that key.
+// "CPX1" (builds before Nov 25 2026): chunks sealed with the vault's master key. Still read, never written.
+const MAGIC = [0x43, 0x50, 0x58, 0x32];
+const MAGIC_V1 = [0x43, 0x50, 0x58, 0x31];
+// Thumbnails written since CPX2 start with "CPT2" and the wrapped item key. Older ones are a bare
+// sealed image (sealed with the master key), which is tried if the new layout doesn't open.
+const THUMB_MAGIC = [0x43, 0x50, 0x54, 0x32];
+
+const startsWith = (bytes: Uint8Array, magic: number[]) => magic.every((m, i) => bytes[i] === m);
+
+function concat(...parts: Uint8Array[]) {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.length;
+  }
+  return out;
+}
+
+export type StoredIndex<Item, Folder> = { v: 1; items: Item[]; folders: Folder[] };
+
+function ensure(dir: Directory) {
+  if (!dir.exists) dir.create({ intermediates: true, idempotent: true });
+  return dir;
+}
+
+/** `vaults/` or `recovery/`, created if needed and kept out of backups. */
+function ensureRoot(dir: Directory) {
+  if (!dir.exists) {
+    dir.create({ intermediates: true, idempotent: true });
+    excludeFromBackup(dir.uri);
+  }
+  return dir;
+}
+
+const ensureVaultDir = (locator: string) => {
+  ensureRoot(vaultsRoot());
+  return ensure(vaultDir(locator));
+};
+
+/**
+ * Marks the vault folders as excluded from iCloud and computer backups. Run at launch, so folders made
+ * by builds before the exclusion are covered too. On Android it's a no-op (allowBackup is off).
+ */
+export function excludeVaultsFromBackup() {
+  for (const dir of [vaultsRoot(), recoveryRoot()]) {
+    if (dir.exists) excludeFromBackup(dir.uri);
+  }
+}
+
+/**
+ * For backups (core/vault/backup.ts): a vault's folder, the vaults root (created if needed and kept out of
+ * OS backups) and the folder for temporary copies (deleted on lock and on launch).
+ */
+export const vaultFolder = (locator: string) => vaultDir(locator);
+export const vaultsFolder = () => ensureRoot(vaultsRoot());
+export const tempFolder = () => ensure(tempRoot());
+
+type KeyFile = { v: 1; kdf?: KdfVersion; wrap: string };
+type RecoveryFile = { v: 1; kdf?: KdfVersion; vault: string; wrap: string };
+
+// --- vault keys --------------------------------------------------------------------------
+
+/** A folder without key.json is never a vault: it's left from a wipe and waiting to be deleted. */
+export function anyVaultExists() {
+  return vaultKeyFiles().length > 0;
+}
+
+/**
+ * How many vaults are on this device. Only for the free-plan vault limit; never shown. An emergency
+ * passcode's folder looks like a vault on disk, so it's counted too.
+ */
+export function countVaults() {
+  return vaultKeyFiles().length;
+}
+
+export function vaultExists(locator: string) {
+  return new File(vaultDir(locator), "key.json").exists;
+}
+
+/** `kdf`: the derivation that made the key wrapping it (the current passcode derivation). */
+export async function writeWrappedKey(locator: string, wrapped: string, kdf: KdfVersion) {
+  const file = new File(ensureVaultDir(locator), "key.json");
+  await file.write(JSON.stringify({ v: 1, kdf, wrap: wrapped } satisfies KeyFile));
+}
+
+export async function readWrappedKey(locator: string): Promise<string | null> {
+  const file = new File(vaultDir(locator), "key.json");
+  if (!file.exists) return null;
+  return (JSON.parse(await file.text()) as KeyFile).wrap;
+}
+
+/** Which derivation wrapped this vault's key, or null if there's no vault here. */
+export async function vaultKdf(locator: string): Promise<KdfVersion | null> {
+  const file = new File(vaultDir(locator), "key.json");
+  if (!file.exists) return null;
+  return (JSON.parse(await file.text()) as KeyFile).kdf ?? 1;
+}
+
+/** `wrapped` must come from the current (v2) recovery derivation; the file records that. */
+export async function writeRecoveryPointer(recoveryLocator: string, vaultLocator: string, wrapped: string) {
+  const file = new File(ensureRoot(recoveryRoot()), `${recoveryLocator}.json`);
+  await file.write(JSON.stringify({ v: 1, kdf: 2, vault: vaultLocator, wrap: wrapped } satisfies RecoveryFile));
+}
+
+export async function readRecoveryPointer(recoveryLocator: string): Promise<{ vault: string; wrap: string } | null> {
+  const file = new File(recoveryRoot(), `${recoveryLocator}.json`);
+  if (!file.exists) return null;
+  return JSON.parse(await file.text()) as RecoveryFile;
+}
+
+export function deleteRecoveryPointer(recoveryLocator: string) {
+  const file = new File(recoveryRoot(), `${recoveryLocator}.json`);
+  if (file.exists) file.delete();
+}
+
+/** A new passcode (after recovery, or changed in Settings) means a new locator, so the vault's folder moves there. */
+export function moveVault(from: string, to: string) {
+  if (from === to) return;
+  const dir = vaultDir(from);
+  dir.rename(to);
+}
+
+// --- moving vaults to the current KDF ----------------------------------------------------------
+
+async function readJsonFiles<T>(files: File[]): Promise<{ file: File; data: T }[]> {
+  return Promise.all(files.map(async (file) => ({ file, data: JSON.parse(await file.text()) as T })));
+}
+
+function vaultKeyFiles() {
+  const root = vaultsRoot();
+  if (!root.exists) return [];
+  return root
+    .list()
+    .filter((entry): entry is Directory => entry instanceof Directory)
+    .map((dir) => new File(dir, "key.json"))
+    .filter((file) => file.exists);
+}
+
+function recoveryFiles() {
+  const root = recoveryRoot();
+  if (!root.exists) return [];
+  return root.list().filter((entry): entry is File => entry instanceof File && entry.name.endsWith(".json"));
+}
+
+/** Every derivation some vault's key is wrapped with. An older one is only worth trying while it's here. */
+export async function vaultKdfsOnDisk(): Promise<KdfVersion[]> {
+  return [...new Set((await readJsonFiles<KeyFile>(vaultKeyFiles())).map(({ data }) => data.kdf ?? 1))];
+}
+
+/** True while any recovery file was made with the v1 derivation. */
+export async function legacyRecoveryPointersRemain() {
+  return (await readJsonFiles<RecoveryFile>(recoveryFiles())).some(({ data }) => (data.kdf ?? 1) < 2);
+}
+
+/**
+ * Points recovery files at a vault's new folder: when the passcode changes, and when a vault moves to the
+ * current derivation after a passcode unlock. A v1 recovery file keeps its v1 wrap (the phrase isn't known
+ * then; its 99 bits don't need a slow hash) until the phrase is next used.
+ */
+export async function retargetRecoveryPointers(from: string, to: string) {
+  for (const { file, data } of await readJsonFiles<RecoveryFile>(recoveryFiles())) {
+    if (data.vault === from) await file.write(JSON.stringify({ ...data, vault: to }));
+  }
+}
+
+/**
+ * Finds the vault whose index this master key opens. For when a saved folder name may be out of date:
+ * Face ID set up before the vault's passcode changed or it moved to a newer locator (another vault can
+ * take the old folder since), or a move that was cut off. `likely`, the saved name, is tried first.
+ */
+export async function findVaultByMasterKey(key: AESEncryptionKey, likely?: string): Promise<string | null> {
+  const keyFiles = vaultKeyFiles();
+  const ordered = likely ? [...keyFiles.filter((f) => f.parentDirectory.name === likely), ...keyFiles.filter((f) => f.parentDirectory.name !== likely)] : keyFiles;
+  for (const keyFile of ordered) {
+    const index = new File(keyFile.parentDirectory, "index.enc");
+    if (!index.exists) continue;
+    try {
+      await open(await index.bytes(), key, "index");
+      return keyFile.parentDirectory.name;
+    } catch {
+      // Another vault's index.
+    }
+  }
+  return null;
+}
+
+// --- index -------------------------------------------------------------------------------
+
+export async function writeIndex<I, F>(locator: string, key: AESEncryptionKey, index: StoredIndex<I, F>) {
+  const json = asciiJson(index);
+  const bytes = new Uint8Array(json.length);
+  for (let i = 0; i < json.length; i++) bytes[i] = json.charCodeAt(i);
+  const file = new File(ensureVaultDir(locator), "index.enc");
+  await file.write(await seal(bytes, key, "index"));
+}
+
+export async function readIndex<I, F>(locator: string, key: AESEncryptionKey): Promise<StoredIndex<I, F>> {
+  const file = new File(vaultDir(locator), "index.enc");
+  if (!file.exists) return { v: 1, items: [], folders: [] };
+  const bytes = await open(await file.bytes(), key, "index");
+  let json = "";
+  for (let i = 0; i < bytes.length; i += 8192) json += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  return JSON.parse(json) as StoredIndex<I, F>;
+}
+
+/** JSON with every non-ASCII character escaped, so it round-trips through bytes without a UTF-8 codec. */
+function asciiJson(value: unknown) {
+  return JSON.stringify(value).replace(/[\u007f-￿]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
+// --- item contents ------------------------------------------------------------------------
+
+function u32(n: number) {
+  return new Uint8Array([n & 0xff, (n >>> 8) & 0xff, (n >>> 16) & 0xff, (n >>> 24) & 0xff]);
+}
+
+function readU32(b: Uint8Array) {
+  return (b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24)) >>> 0;
+}
+
+/**
+ * Encrypts a file into the vault with its own key, in 1 MB chunks, so large videos never sit in
+ * memory whole. The file starts with the item key wrapped by the master key. Each chunk is bound to
+ * the item id, its position and whether it is the last one, so chunks can't be reordered, swapped
+ * between items or cut off without decryption failing.
+ * Returns the plaintext size in bytes.
+ */
+export async function encryptFileInto(locator: string, itemKey: ItemKey, id: string, sourceUri: string): Promise<number> {
+  const source = new File(sourceUri);
+  const size = source.size;
+  const target = new File(ensure(new Directory(ensureVaultDir(locator), "b")), id);
+  target.create({ overwrite: true });
+  const input = source.open(FileMode.ReadOnly);
+  const output = target.open(FileMode.WriteOnly);
+  try {
+    output.writeBytesSync(new Uint8Array(MAGIC));
+    output.writeBytesSync(u32(itemKey.wrapped.length));
+    output.writeBytesSync(itemKey.wrapped);
+    let index = 0;
+    do {
+      const chunk = await input.readBytes(CHUNK_SIZE);
+      const last = (input.offset ?? size) >= size;
+      const sealed = await seal(chunk, itemKey.key, `${id}:${index}:${last ? 1 : 0}`);
+      output.writeBytesSync(u32(sealed.length));
+      output.writeBytesSync(sealed);
+      index++;
+    } while ((input.offset ?? size) < size);
+  } finally {
+    input.close();
+    output.close();
+  }
+  return size;
+}
+
+/**
+ * Decrypts an item to a temporary file (deleted on lock) and returns its URI. The copy gets a random
+ * name, or `fileName` (in a folder of its own) when it's going to be shared.
+ */
+export async function decryptToTemp(locator: string, master: AESEncryptionKey, id: string, extension: string, fileName?: string): Promise<string> {
+  const source = new File(vaultDir(locator), "b", id);
+  const size = source.size;
+  const target = fileName
+    ? new File(ensure(new Directory(tempRoot(), randomId())), fileName)
+    : new File(ensure(tempRoot()), `${randomId()}.${extension || "bin"}`);
+  target.create({ overwrite: true });
+  const input = source.open(FileMode.ReadOnly);
+  const output = target.open(FileMode.WriteOnly);
+  try {
+    const magic = input.readBytesSync(4);
+    let key: AESEncryptionKey;
+    if (startsWith(magic, MAGIC)) {
+      const wrapped = await input.readBytes(readU32(input.readBytesSync(4)));
+      key = await unwrapItemKey(wrapped, master, id);
+    } else if (startsWith(magic, MAGIC_V1)) {
+      key = master;
+    } else {
+      throw new Error("Not a Cloakpix file");
+    }
+    let index = 0;
+    while ((input.offset ?? size) < size) {
+      const length = readU32(input.readBytesSync(4));
+      const sealed = await input.readBytes(length);
+      const last = (input.offset ?? size) >= size;
+      output.writeBytesSync(await open(sealed, key, `${id}:${index}:${last ? 1 : 0}`));
+      index++;
+    }
+  } catch (error) {
+    output.close();
+    target.delete();
+    throw error;
+  } finally {
+    input.close();
+  }
+  output.close();
+  return target.uri;
+}
+
+/** Writes the thumbnail sealed with the item's own key, with that key (wrapped) in front. */
+export async function writeThumbnail(locator: string, itemKey: ItemKey, id: string, jpeg: Uint8Array) {
+  const file = new File(ensure(new Directory(ensureVaultDir(locator), "t")), id);
+  const sealed = await seal(jpeg, itemKey.key, `thumb:${id}`);
+  await file.write(concat(new Uint8Array(THUMB_MAGIC), u32(itemKey.wrapped.length), itemKey.wrapped, sealed));
+}
+
+export async function readThumbnail(locator: string, master: AESEncryptionKey, id: string): Promise<Uint8Array | null> {
+  const file = new File(vaultDir(locator), "t", id);
+  if (!file.exists) return null;
+  const bytes = await file.bytes();
+  if (startsWith(bytes, THUMB_MAGIC)) {
+    try {
+      // slice() copies, so the native side never gets a view with an offset into a larger buffer.
+      const length = readU32(bytes.slice(4, 8));
+      const key = await unwrapItemKey(bytes.slice(8, 8 + length), master, id);
+      return await open(bytes.slice(8 + length), key, `thumb:${id}`);
+    } catch {
+      // A thumbnail from before per-item keys whose random nonce happens to start with "CPT2".
+    }
+  }
+  return open(bytes, master, `thumb:${id}`);
+}
+
+export function deleteItemFiles(locator: string, id: string) {
+  for (const file of [new File(vaultDir(locator), "b", id), new File(vaultDir(locator), "t", id)]) {
+    if (file.exists) file.delete();
+  }
+}
+
+// --- emergency passcodes and wipes ---------------------------------------------------------------
+
+/**
+ * An emergency (duress) passcode's folder: key.json wraps the master key of the vault it opens, and
+ * index.enc is an empty index plus `duress.vault` (that vault's folder when it was set), sealed with a key
+ * derived from that master key (duressRecordKey), not the master key itself. On disk it's a vault folder
+ * like any other. Written index first, so a folder cut off before its key.json is never opened as a vault.
+ */
+export async function writeDuressRecord(locator: string, recordKey: AESEncryptionKey, vault: string) {
+  await writeIndex(locator, recordKey, { v: 1, items: [], folders: [], duress: { vault } } as StoredIndex<never, never>);
+}
+
+/** The vault folder an emergency passcode's record names, or null if this folder isn't one sealed with `recordKey`. */
+export async function readDuressRecord(locator: string, recordKey: AESEncryptionKey): Promise<string | null> {
+  if (!new File(vaultDir(locator), "index.enc").exists) return null;
+  try {
+    const record = (await readIndex<never, never>(locator, recordKey)) as { duress?: { vault?: unknown } };
+    return typeof record.duress?.vault === "string" ? record.duress.vault : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Every folder with a key, by name: vaults and emergency passcodes alike. */
+export function vaultLocators() {
+  return vaultKeyFiles().map((file) => file.parentDirectory.name);
+}
+
+/**
+ * Every vault gets a recovery file, so an emergency passcode's folder gets one too, or it would stand out
+ * as the folder no recovery file names. Its wrap is random bytes the length of a real one (AES-GCM output
+ * looks random), under a random name no phrase derives.
+ */
+export async function writeDecoyRecoveryPointer(vaultLocator: string) {
+  const file = new File(ensureRoot(recoveryRoot()), `${bytesToHex(getRandomBytes(16))}.json`);
+  // A wrapped master key: 12-byte nonce, 32-byte key, 16-byte tag.
+  await file.write(JSON.stringify({ v: 1, kdf: 2, vault: vaultLocator, wrap: bytesToHex(getRandomBytes(60)) } satisfies RecoveryFile));
+}
+
+/** Deletes the recovery files that name this folder. */
+export async function deleteRecoveryPointersTo(vaultLocator: string) {
+  for (const { file, data } of await readJsonFiles<RecoveryFile>(recoveryFiles())) {
+    if (data.vault === vaultLocator) file.delete();
+  }
+}
+
+/**
+ * Crypto-shredding: deletes the key.json of every folder not in `keep`, and every recovery file that doesn't
+ * name one of them. Those were the only places the other vaults' master keys were stored (Face ID's copy is
+ * the session's job), so their files can't be opened from this moment, even before they're deleted.
+ * Quick (a few small files), and safe to run again if it was cut off.
+ */
+export async function shredVaultsExcept(keep: ReadonlySet<string>) {
+  for (const keyFile of vaultKeyFiles()) {
+    if (!keep.has(keyFile.parentDirectory.name)) keyFile.delete();
+  }
+  for (const file of recoveryFiles()) {
+    let vault: unknown = null;
+    try {
+      vault = (JSON.parse(await file.text()) as RecoveryFile).vault;
+    } catch {
+      // Unreadable: it can't name a kept vault.
+    }
+    if (typeof vault !== "string" || !keep.has(vault)) file.delete();
+  }
+}
+
+/** Removes one folder's key, so it's purged like any shredded folder. For turning an emergency passcode off. */
+export function deleteVaultKey(locator: string) {
+  const file = new File(vaultDir(locator), "key.json");
+  if (file.exists) file.delete();
+}
+
+// Shredded folders waiting to be deleted, one file at a time, without holding up the app.
+const purgeQueue: Directory[] = [];
+let purging = false;
+
+const nextTick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+async function deleteSlowly(dir: Directory) {
+  let count = 0;
+  const walk = async (folder: Directory) => {
+    for (const entry of folder.list()) {
+      if (entry instanceof Directory) await walk(entry);
+      else entry.delete();
+      if (++count % 16 === 0) await nextTick();
+    }
+    folder.delete();
+  };
+  await walk(dir);
+}
+
+/**
+ * Deletes every folder under vaults/ that has no key.json (shredded by a wipe, or a turned-off emergency
+ * passcode). Each is first renamed to a random name (shorter than a locator, so no passcode can land on it),
+ * which frees its locator at once: a vault made later with the same passcode starts in a clean folder.
+ * The files are then deleted in the background. Folders left by a cut-off purge are picked up at launch.
+ */
+export function purgeShreddedFolders() {
+  const root = vaultsRoot();
+  if (!root.exists) return;
+  for (const entry of root.list()) {
+    if (!(entry instanceof Directory) || new File(entry, "key.json").exists) continue;
+    if (purgeQueue.some((queued) => queued.name === entry.name)) continue;
+    const name = entry.name.length === 32 ? randomId() : entry.name;
+    if (name !== entry.name) entry.rename(name);
+    purgeQueue.push(new Directory(root, name));
+  }
+  if (purging) return;
+  purging = true;
+  void (async () => {
+    try {
+      while (purgeQueue.length) {
+        const dir = purgeQueue[0];
+        try {
+          if (dir.exists) await deleteSlowly(dir);
+        } catch {
+          // Tried again at the next launch.
+        }
+        purgeQueue.shift();
+      }
+    } finally {
+      purging = false;
+    }
+  })();
+}
+
+// --- housekeeping ---------------------------------------------------------------------------
+
+/** Deletes every decrypted temporary copy. Called on lock and on launch. */
+export function wipeTemp() {
+  const dir = tempRoot();
+  if (dir.exists) dir.delete();
+}
+
+/** Dev reset: removes every vault and recovery pointer on this device. */
+export function wipeEverything() {
+  for (const dir of [vaultsRoot(), recoveryRoot(), tempRoot()]) {
+    if (dir.exists) dir.delete();
+  }
+}
+
+export function deleteTempFile(uri: string) {
+  const file = new File(uri);
+  if (file.exists) file.delete();
+  // A named copy for sharing sits in a folder of its own; remove that too.
+  const folder = file.parentDirectory;
+  const trim = (u: string) => u.replace(/\/+$/, "");
+  if (trim(folder.uri) !== trim(tempRoot().uri) && folder.uri.startsWith(tempRoot().uri) && folder.exists) folder.delete();
+}
+

@@ -1,0 +1,10 @@
+{
+  "platforms": ["apple", "android"],
+  "apple": {
+    "podspecPath": "VaultNative.podspec",
+    "modules": ["VaultNativeModule"]
+  },
+  "android": {
+    "modules": ["expo.modules.vaultnative.VaultNativeModule"]
+  }
+}

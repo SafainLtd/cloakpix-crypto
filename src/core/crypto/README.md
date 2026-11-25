@@ -1,0 +1,265 @@
+# Encryption layer
+
+`keys.ts` (key derivation and AES-GCM), `phrase.ts` (recovery words), `backup.ts` (the backup key),
+`../vault/store.ts` (files on disk) and `../vault/backup.ts` (backup files).
+Argon2id, the hardware key and backup exclusion are native, in the local Expo module `modules/vault-native`.
+Screens never import these directly; they go through `src/features/vault/*`.
+
+**Open source.** This folder, `src/core/vault/store.ts`, `src/core/vault/backup.ts` and `modules/vault-native`
+are published under Apache-2.0 at [github.com/SafainLtd/cloakpix-crypto](https://github.com/SafainLtd/cloakpix-crypto),
+at the same paths. After changing any of them, commit on main and run `scripts/publish-crypto.sh` from the app
+repo (the public repo's README, SECURITY and LICENSE live in `oss/cloakpix-crypto/`). Nothing else is
+published, so keep this README to how the encryption works: business notes go in `docs/`.
+
+## How it works
+
+1. **Device secret.** 32 random bytes created on first use and kept in the iOS Keychain / Android
+   Keystore with `WHEN_UNLOCKED_THIS_DEVICE_ONLY`. It never leaves the phone, so a copy of the app's
+   files can't be attacked anywhere else.
+2. **Passcode → keys (KDF v3).**
+   - **Argon2id** (RFC 9106, version 0x13) with 128 MiB of memory, 4 passes and 4 lanes, salted with the
+     device secret + `cloakpix:passcode:v2`, gives 64 bytes `A`. It runs natively (the reference C code from
+     the Argon2 authors, `modules/vault-native/cpp/argon2`, upstream commit `f57e61e`), one thread per lane:
+     106 ms on an M1 Pro simulator, roughly 0.5–1 s on a mid-range phone (lanes on efficiency cores are
+     several times slower). Its output matches `@noble/hashes`' argon2id.
+   - **Hardware key** (`hardwareKeyMix`): `A` goes through a key that never leaves the phone's security
+     chip, giving 32 bytes `H`. iOS: a P-256 key in the Secure Enclave (CryptoKit, created with
+     `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` + `.privateKeyUsage`, so it works only while the phone
+     is unlocked); `H` = ECDH x-coordinate of the key × `HashToPoint(A)` (try-and-increment on SHA-256,
+     16 candidates a round, `modules/vault-native/ios/HardwareKey.swift`). The point must come from a
+     hash: with a point of known discrete log `s`, `s × publicKey` would give the same answer without the
+     chip. Android: an HMAC-SHA256 Keystore key, in StrongBox where the phone has it and the TEE
+     otherwise (`HardwareKey.kt`); `H` = HMAC(key, `A`). About 12 ms in the Secure Enclave.
+   - **HKDF-SHA256**(`A ‖ H`, salt `cloakpix:passcode:v3`, info `wrap-key+locator`) gives 64 bytes: a
+     256-bit key that wraps the vault's master key, and a **locator** that names the vault's folder.
+
+   This is 2HashDH: without the chip's answer, neither the key nor the locator can be computed, so every
+   guess has to run on this phone, even for someone with a copy of its storage and the device secret.
+   There is no list of vaults: the app finds a vault only by deriving its locator from a passcode, which
+   is what makes a decoy vault deniable inside the app. The locator is as costly to test as the key, so
+   it gives no shortcut. The Simulator has no Secure Enclave; there the key is a software P-256 key in
+   the Keychain, only so the same code runs. Emulators use Keystore's software key.
+3. **Master key.** Each vault has a random 256-bit master key, stored only wrapped (AES-256-GCM) by the
+   passcode key in `vaults/<locator>/key.json`, and by the recovery key in `recovery/<locator>.json`.
+4. **Everything encrypted with AES-256-GCM** (`expo-crypto`, native). The master key seals the index of
+   items and folders (`index.enc`). Every item gets its **own random 256-bit key**, stored only wrapped by
+   the master key (bound to the item's id) at the start of its content file and its thumbnail file. That
+   key seals the thumbnail and the item's contents in 1 MB chunks. Each chunk is bound to its item,
+   position and "last chunk" flag as additional data, so chunks can't be swapped, reordered or cut off.
+   Files written before per-item keys (`CPX1`, sealed with the master key) are still read.
+5. **Recovery phrase.** Nine words from the BIP-39 English list (99 bits), run through Argon2id with the
+   device secret (`cloakpix:recovery:v2`, no hardware key), unwrap the master key. 99 bits can't be
+   guessed anyway, and leaving the chip out means the phrase still opens the vault if the hardware key is
+   ever lost. Recovering moves the vault to the new passcode's locator.
+6. **Changing the passcode** (`changePasscode` in `features/vault/session.ts`): the current passcode is
+   checked (wrong tries count toward the lockout). Then the vault's recovery file is pointed at the new
+   locator (its wrap and `kdf` are left as they are), the folder is renamed to it, and the master key is
+   wrapped with the new passcode's key. Nothing is re-encrypted. Until the rename the old passcode still
+   opens the vault; after it, the recovery phrase does (a recovery file naming a missing folder is
+   resolved by master key, as below). Face ID needs no change: it holds the master key, and a saved
+   folder name that's out of date is resolved the same way.
+7. **Face ID / fingerprint.** Turning it on stores that vault's master key in a Keychain / Keystore item
+   that needs a biometric check to read (`requireAuthentication`). Other vaults are never stored there.
+   Unlocking opens the vault whose `index.enc` that key opens, trying the saved folder name first. The
+   name alone isn't trusted: it goes out of date when the vault moves, and another vault can take the
+   old folder (one made with the old passcode). If no vault opens with the key, Face ID is turned off.
+8. **Lockout** (failed attempts and the wait) is kept in secure storage, so restarting the app doesn't reset it.
+   "Erase after 10 wrong passcodes" and emergency passcodes build on it: see the section below.
+9. **Decrypted copies** (full-size viewing, video playback and export) live in `Caches/open/` and are
+   deleted on lock, when the viewer or share sheet closes, and on launch. An exported copy keeps the
+   item's name, in a folder of its own.
+10. **Vaults stay out of OS backups.** iOS: `vaults/` and `recovery/` carry `NSURLIsExcludedFromBackupKey` (set
+   when they're created and again on every launch), so they stay out of iCloud and computer backups. Android:
+   `allowBackup: false`. The files couldn't be opened from an OS backup anyway (the device secret is
+   `THIS_DEVICE_ONLY`); leaving them out saves iCloud space and keeps a restored phone from showing a vault no
+   passcode opens. The only way a vault leaves the phone is the optional backup below.
+
+## Backups (optional, per vault)
+
+Settings → Backup makes one file per vault that opens on any phone with the vault's **recovery phrase alone**.
+Off until the person turns it on. Code: `backup.ts` (key), `../vault/backup.ts` (file format),
+`src/features/vault/backup.ts` (turning on, making, restoring).
+
+- **Phrase only, never the passcode.** A 6-digit passcode has a million values; anything it opened offline would
+  be cracked in minutes. So the passcode path (chip, device secret) stays phone-only, and the backup key is
+  Argon2id over the nine words (128 MiB, 4 passes, 4 lanes, 32 bytes), salted with 16 random bytes kept in the
+  backup + `cloakpix:backup:v1`, with **no device secret and no hardware key**. 99 bits can't be guessed even
+  offline. That key wraps the master key (AES-256-GCM, context `backup-master-key`).
+- **Trade-off, stated in the app:** anyone with the backup file *and* the recovery phrase can open it without
+  the phone.
+- **Turning it on** asks for the phrase. It's checked by unwrapping this vault's recovery file (`recovery/…json`,
+  v1 files too) and comparing the master key with the open vault's, so another vault's phrase gets the same
+  "doesn't match" as a typo. Then a fresh salt is drawn and the phrase-wrapped master key is saved in
+  `vaults/<locator>/backup.enc`, sealed with the master key (context `backup-settings`), with the last backup
+  date. Later backups reuse it and don't ask for the phrase. Turning backups off deletes `backup.enc`. The
+  setting lives inside the vault, so a decoy shows nothing about other vaults.
+- **The file** (`backup-YYYY-MM-DD.bak`, a neutral name: no vault count, nothing about decoys). Little-endian:
+  `CPXB`, u32 + ASCII JSON header `{ v: 1, created, kdf, salt, wrap }`, then every file in the vault's folder
+  except `key.json` and `backup.enc` (u16 + path, u64 size, the bytes exactly as on disk: they're already
+  sealed with per-item keys and the master key, so nothing is encrypted again), u16 0, then a manifest sealed
+  with the master key (context `backup-manifest`) listing each path, size and hash (SHA-256 over the native
+  SHA-256 of each 1 MB chunk). Files are streamed in 1 MB chunks both ways; videos never sit in memory whole.
+  The format is the same on iPhone and Android.
+- **Saving.** The file is written to `Caches/open/` (deleted on lock and on launch), shared with the system share
+  sheet (Save to Files / iCloud Drive / Google Drive / AirDrop / a computer) inside `withAutoLockPaused`, then
+  deleted. The vault must still be open when the sheet closes (`isVaultOpen()`); writing stops if it locks.
+  The share sheet doesn't report whether the file was saved, so the date is recorded when it closes.
+- **Restoring** ("Restore from a backup" on the welcome and recover screens): pick the file, type the phrase,
+  set a new 6-digit passcode. The header's KDF parameters are bounds-checked first (a file can't ask for
+  gigabytes of memory). The phrase unwraps the master key; a vault this key already opens on this phone is
+  refused (it would give two vaults one phrase). The files are unpacked into a temporary folder and checked
+  against the manifest and the index before anything is put in place. Then this phone's recovery file is
+  written for the same phrase (v2, this phone's device secret), `key.json` is written with the new passcode's
+  key (current KDF, v3) inside the unpacked folder, and the folder moves into `vaults/<locator>` in one step.
+  Backups stay on for the restored vault. Free-plan limits don't apply (they only stop adding).
+- **Wipes don't reach backup files.** The emergency passcode and "Erase after 10 wrong passcodes" shred the
+  vaults on this phone; a backup file saved elsewhere still opens with its recovery phrase. An emergency
+  passcode's folder never opens with a restored master key (its index is sealed with a derived key), so it
+  isn't mistaken for the vault being restored.
+- **Not built:** automatic backups to iCloud Drive / Google Drive (see Known limits).
+
+## Emergency passcode and erasing
+
+Code: `src/features/vault/duress.ts` (emergency passcode), `src/features/vault/wipe.ts` (wiping, crash-safe),
+`src/features/security/eraseAfterFailures.ts` (the setting), and the hooks in `unlock` / `countFailedAttempt`
+(`src/features/vault/session.ts`). Shredding and purging are in `../vault/store.ts`.
+
+### Emergency (duress) passcode — Pro
+
+Set from inside a vault (Settings → Passcode & unlock → Emergency passcode). Typed on the lock screen, it opens
+that vault and destroys every other vault on the phone.
+
+- **Stored like a vault.** The passcode is derived like any other (KDF v3), giving a locator and a wrap key.
+  `vaults/<its locator>/key.json` wraps the master key of the vault it opens. `index.enc` holds an empty index
+  plus `duress.vault` (that vault's folder when it was set), sealed with `duressRecordKey(master)` (HKDF of the
+  master key, `cloakpix:vault-subkey:v1` / `duress-record`), not with the master key. A decoy recovery file
+  (random name, random 60-byte wrap, `vault` = the folder) is written next to it, because every real vault
+  has a recovery file and a folder that none names would stand out.
+- **Found the same way as any passcode.** `unlock` derives the locator and unwraps key.json as usual. Opening
+  the index with the master key fails (it's sealed with the derived key), so it tries the record: if that
+  opens, the passcode is an emergency one. There's no list, flag or setting that says one exists.
+- **What happens.** The vault it opens is found by its master key (`findVaultByMasterKey`, the saved folder
+  first), so it still works after that vault's passcode changes or it's recovered with its phrase. Then
+  `wipeVaults` keeps that vault and the emergency passcode's folder, and destroys the rest (below). The vault
+  opens like any unlock: same screen, no extra prompt or message, the lockout count cleared. The extra work
+  is a failed and a successful decrypt of two small indexes and a few file deletes, next to Argon2id's
+  0.5–1 s, so the timing is close to a normal unlock. The emergency passcode keeps working afterwards.
+- **Face ID.** The Face ID switch (`cloakpix.biometrics.v1`) now holds `biometricTag(master)` of the vault it
+  opens (HKDF, `face-id-tag`) instead of `"1"`, so a wipe can tell whether Face ID belongs to the kept vault
+  without a biometric check. If it does, it stays on; otherwise (or with a switch set before this change)
+  Face ID's copy of the master key is deleted and Face ID is off.
+- **Setting, changing, turning off.** Each needs the open vault's master key, not the emergency passcode: the
+  vault finds its own emergency passcode's folder by trying `duressRecordKey(master)` on every folder's
+  index. Setting one requires this vault's passcode first, and replaces any earlier one (the new folder is
+  written, record first, then key.json, then the old one removed). Turning off deletes its key.json and
+  decoy recovery file, then the folder. The screen never says whether one is set, so a person browsing a
+  vault can't tell. An emergency passcode can't be any vault's passcode or another vault's emergency
+  passcode, and a passcode that's in use as one can't be used for a new vault or a passcode change.
+- **Recovery phrase.** The kept vault's phrase works as before. A vault's emergency passcode has no phrase.
+
+### Wiping (`wipeVaults`)
+
+1. What to keep (folder names, and whether Face ID stays) is written to the Keychain / Keystore
+   (`cloakpix.pending-wipe.v1`, this device only).
+2. **Crypto-shredding.** Every other folder's `key.json` is deleted, every recovery file that doesn't name a
+   kept folder is deleted, and Face ID's copy of a master key unless it's kept. Those were the only places
+   the other vaults' master keys were stored; each item's key is wrapped by its vault's master key, so from
+   here nothing of theirs can be decrypted, even with the right passcode or phrase. This is a few small
+   files, so it's done before the vault opens.
+3. The note from step 1 is deleted. The shredded folders (no key.json) are renamed to random names shorter
+   than a locator, which frees their locators at once, and their files are deleted in the background, a
+   few at a time so the app doesn't stall.
+
+Cut off at any point: before step 1 nothing has happened (and nothing has opened). During step 2 the note is
+still there, and the next launch finishes the wipe in `hydrate`, before the lock screen appears. During step
+3, every folder without a key.json is purged at the next launch. A folder without a key.json is never a
+vault (every write path gives a folder its key.json before anything can open it), so `anyVaultExists` and
+`countVaults` ignore them.
+
+### Erase after 10 wrong passcodes — free, off by default
+
+- **Where the setting lives.** One device-wide flag in the Keychain / Keystore
+  (`cloakpix.erase-after-failures.v1`, `WHEN_UNLOCKED_THIS_DEVICE_ONLY`), next to the lockout count. The
+  lock screen needs it before any vault is open, and a per-vault setting stored outside the vaults would
+  show how many vaults there are. It reads the same in every vault and says nothing about how many exist.
+- **When it fires.** The 10th wrong passcode in a row (the same persisted count as the lockout: the lock
+  screen, and the current-passcode step of changing a passcode or setting an emergency passcode). The waits
+  still apply (30 s after the 5th, up to 15 min). From the 5th wrong try the lock screen says how many tries
+  are left before everything is erased, so the owner isn't caught out.
+- **What it does.** `wipeVaults` with nothing kept, then the device secret is deleted (so no passcode or
+  phrase derives the old keys again), the lockout is reset, the setting is turned off, and the app returns
+  to setup. The disguise is left as it is.
+- With the calculator disguise, only a 6-digit number followed by = with no sum pending counts as a try.
+
+### What a forensic copy can still show
+
+- **An extra folder.** An emergency passcode's folder looks like a vault that has never held anything:
+  key.json, a small index.enc and a recovery file. It adds one to the folder count (see "Folder count on
+  disk" below), and file dates show when it was made. It's counted by the free-plan vault limit too.
+- **That a wipe happened**, for a while: folders with random 24-character names and no key.json until the
+  background purge ends, and `cloakpix.pending-wipe.v1` in the Keychain if the wipe was cut off before the
+  next launch. Face ID being off afterwards (when it belonged to another vault) is also a change someone
+  could notice.
+- **Deleted files.** On iOS each file has its own Data Protection key, thrown away when the file is deleted,
+  so a deleted key.json can't be read back from flash. Android's file-based encryption works per file too,
+  but Cloakpix can't promise that a deleted file's blocks are unreadable on every phone.
+- **A copy taken before.** Shredding can't reach a copy of the storage made before the emergency passcode was
+  used. The device secret and hardware key stay (the kept vault needs them), so files put back from such a
+  copy would open with their passcodes again. "Erase after 10 wrong passcodes" deletes the device secret, so
+  it doesn't have this gap.
+- **The settings.** `cloakpix.erase-after-failures.v1` shows the setting is on. Whether an emergency passcode
+  exists can't be told without a passcode.
+
+## KDF versions and migration
+
+`key.json` and each recovery file record `kdf` (files without it are v1).
+
+- **v3** (since 2026-11-25): Argon2id + hardware key + HKDF as above. Every passcode-wrapped key is
+  written with it, on any phone with a hardware key (`currentPasscodeKdf()`; `hardwareKeyLevel()` is null
+  only on web).
+- **v2**: Argon2id alone. Recovery files are written with it. Passcode keys on v2 are only read.
+- **v1**: PBKDF2-HMAC-SHA256 in JS (`@noble/hashes`), 4,000 rounds, `cloakpix:<purpose>:v1`. Only read.
+
+`deriveFromPasscode(passcode, older)` returns the current derivation first, then each older one asked
+for. v2 is free alongside v3 (same Argon2id run, so one unlock costs one Argon2id and one chip call);
+v1 is its own run. `src/features/vault/session.ts` asks for an older version only while some `key.json`
+on disk still records it (`vaultKdfsOnDisk()`):
+
+- **Passcode unlock** of an older vault: the master key is re-wrapped with the current key, the folder is
+  renamed to the current locator, and its recovery file is pointed at the new folder. So the older
+  locator, which can be tested without the chip (v2) or cheaply (v1), doesn't stay on disk. A v1
+  recovery file keeps its v1 wrap and locator until the phrase is next used (the phrase isn't known at
+  unlock; its 99 bits don't need a slow hash).
+- **Recovery phrase** matching a v1 recovery file: the new passcode's key and a fresh v2 recovery file
+  are written, and the v1 recovery file is deleted.
+- **Face ID / fingerprint** can't migrate (no passcode). For a vault on an older derivation it asks for
+  the passcode once instead of opening, so a vault doesn't stay on it for as long as Face ID keeps
+  working. After a migration, Face ID's saved folder name is stale; the vault is found by trying its
+  master key on each folder's `index.enc`. (That name sits in the biometric-protected item next to the
+  master key, so it's no use to someone who can't pass Face ID.)
+- Every step is safe to cut off: a folder renamed before its new key was written still opens (each
+  older key is tried on all of the passcode's folders), and a recovery file naming a folder that moved
+  is resolved the same way, by master key.
+
+## Known limits / next steps
+
+- **Passcode length.** The hardware key forces every guess onto the phone itself, but a 6-digit passcode
+  is still only a million guesses. Someone with code running on the unlocked phone (a jailbreak or root
+  exploit) can skip the app's lockout and call the chip directly: at Argon2id's 0.1–1 s a guess, all
+  million take days, not seconds, and can't be spread over more machines. Longer passcodes would push
+  that to years. Unlike the iOS key, the Android key isn't yet limited to an unlocked phone
+  (`setUnlockedDeviceRequired`); that needs testing on phones without a screen lock first.
+- **Folder count on disk.** Inside the app nothing shows how many vaults exist, but someone with the raw
+  files (jailbreak, forensic copy) can count the folders under `vaults/`, and the `kdf` field and file
+  dates show which vaults were opened since an update. Padding with dummy folders would hide the count.
+- **Streaming playback.** Videos are decrypted to a temporary file before playing. Streaming decryption
+  needs a custom AVPlayer resource loader / ExoPlayer data source.
+- **Automatic backups and sync.** Backups are manual: the person makes one and saves it with the share sheet.
+  Next: write the same file on a schedule to the app's iCloud Drive container (iOS) or Google Drive (Android).
+  The phrase-wrapped key is already saved in each vault (`backup.enc`), so no phrase is needed for that. Sync
+  between phones isn't planned yet.
+- **Backups record the date when the share sheet closes**, even if the person cancelled it there (the sheet
+  doesn't say). A folder picker on Android (`Directory.pickDirectoryAsync`) would let it confirm the save.
+- **Android device-to-device transfer.** `allowBackup: false` stops Google cloud backups, but on Android 12+
+  a phone-to-phone transfer can still copy app files unless `dataExtractionRules` excludes them. They'd be
+  unopenable (the Keystore key doesn't move), but they'd show as locked vaults on the new phone.
