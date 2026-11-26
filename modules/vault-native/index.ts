@@ -6,6 +6,9 @@ type VaultNativeModule = {
   hardwareKeyMix(input: Uint8Array): Promise<Uint8Array>;
   excludeFromBackup(uri: string): boolean;
   isExcludedFromBackup(uri: string): boolean;
+  imageHasLocation(uri: string): Promise<boolean>;
+  videoHasLocation(uri: string): Promise<boolean>;
+  removeImageLocation(uri: string): Promise<boolean>;
 };
 
 /**
@@ -46,4 +49,22 @@ export function excludeFromBackup(uri: string): boolean {
 
 export function isExcludedFromBackup(uri: string): boolean {
   return VaultNative?.isExcludedFromBackup(uri) ?? false;
+}
+
+/**
+ * Reads a photo or video back with the platform's own readers (ImageIO / AVFoundation on iOS,
+ * ExifInterface / MediaMetadataRetriever on Android) and says whether it still has location.
+ * null where there's no native module (web).
+ */
+export async function nativeHasLocation(uri: string, kind: "photo" | "video"): Promise<boolean | null> {
+  if (!VaultNative) return null;
+  return kind === "photo" ? VaultNative.imageHasLocation(uri) : VaultNative.videoHasLocation(uri);
+}
+
+/**
+ * iOS: rewrites a photo's metadata without location through ImageIO, copying the compressed image
+ * data as it is. Resolves true if it replaced the file. Android and web: always false.
+ */
+export async function rewriteImageWithoutLocation(uri: string): Promise<boolean> {
+  return VaultNative ? VaultNative.removeImageLocation(uri) : false;
 }

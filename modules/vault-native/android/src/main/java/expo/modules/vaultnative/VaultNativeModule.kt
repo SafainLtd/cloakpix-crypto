@@ -1,10 +1,12 @@
 package expo.modules.vaultnative
 
 import android.content.Context
+import android.net.Uri
 import expo.modules.kotlin.exception.CodedException
 import expo.modules.kotlin.exception.Exceptions
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
+import java.io.File
 
 /**
  * Native pieces of the vault that JS can't do well. See ios/VaultNativeModule.swift.
@@ -39,5 +41,20 @@ class VaultNativeModule : Module() {
     Function("excludeFromBackup") { _: String -> true }
 
     Function("isExcludedFromBackup") { _: String -> true }
+
+    // Location in files leaving the vault (LocationCheck.kt). The removal is in JS.
+    AsyncFunction("imageHasLocation") { uri: String -> LocationCheck.imageHasLocation(fileOf(uri)) }
+
+    AsyncFunction("videoHasLocation") { uri: String -> LocationCheck.videoHasLocation(fileOf(uri)) }
+
+    // iOS rewrites a photo's metadata through ImageIO when the JS pass couldn't; there's no such
+    // fallback here, so the file isn't shared.
+    AsyncFunction("removeImageLocation") { _: String -> false }
+  }
+
+  private fun fileOf(uri: String): File {
+    val path = if (uri.startsWith("file:")) Uri.parse(uri).path else uri
+    if (path.isNullOrEmpty() || !path.startsWith("/")) throw CodedException("ERR_FILE_URI", "Not a file URI: $uri", null)
+    return File(path)
   }
 }

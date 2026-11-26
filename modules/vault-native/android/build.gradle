@@ -23,3 +23,8 @@ android {
     }
   }
 }
+
+dependencies {
+  // Reads EXIF and XMP for the location check (LocationCheck.kt). Same version as expo-camera.
+  implementation "androidx.exifinterface:exifinterface:1.4.2"
+}

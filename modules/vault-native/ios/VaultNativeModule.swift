@@ -10,6 +10,8 @@ import Foundation
  - `excludeFromBackup`: keeps the vault's folders out of iCloud and computer backups. The files
    are useless without this phone's device secret, so backing them up only costs iCloud space and
    leaves a vault on a restored phone that can't be opened.
+ - `imageHasLocation` / `videoHasLocation` / `removeImageLocation`: location in copies leaving the
+   vault (LocationRemover.swift).
  */
 public class VaultNativeModule: Module {
   // Its own serial queue: Expo's default AsyncFunction queue is shared by every module, and a run here
@@ -66,6 +68,18 @@ public class VaultNativeModule: Module {
     Function("isExcludedFromBackup") { (uri: String) throws -> Bool in
       let url = try fileURL(uri)
       return try url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup ?? false
+    }
+
+    AsyncFunction("imageHasLocation") { (uri: String) throws -> Bool in
+      try LocationRemover.imageHasLocation(at: try fileURL(uri))
+    }
+
+    AsyncFunction("videoHasLocation") { (uri: String) async throws -> Bool in
+      try await LocationRemover.videoHasLocation(at: try fileURL(uri))
+    }
+
+    AsyncFunction("removeImageLocation") { (uri: String) throws -> Bool in
+      try LocationRemover.removeFromImage(at: try fileURL(uri))
     }
   }
 }

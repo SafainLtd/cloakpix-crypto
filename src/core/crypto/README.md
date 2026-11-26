@@ -67,7 +67,10 @@ published, so keep this README to how the encryption works: business notes go in
    "Erase after 10 wrong passcodes" and emergency passcodes build on it: see the section below.
 9. **Decrypted copies** (full-size viewing, video playback and export) live in `Caches/open/` and are
    deleted on lock, when the viewer or share sheet closes, and on launch. An exported copy keeps the
-   item's name, in a folder of its own.
+   item's name, in a folder of its own. Before it's shared, its location is removed in place (unless
+   Remove location when sharing is off); the iOS ImageIO fallback writes its temporary file next to the
+   copy, in the same folder, so it's deleted with it. The vault's encrypted copy keeps its location.
+   See "Location in files that leave the vault" in `docs/ARCHITECTURE.md`.
 10. **Vaults stay out of OS backups.** iOS: `vaults/` and `recovery/` carry `NSURLIsExcludedFromBackupKey` (set
    when they're created and again on every launch), so they stay out of iCloud and computer backups. Android:
    `allowBackup: false`. The files couldn't be opened from an OS backup anyway (the device secret is
@@ -209,6 +212,16 @@ vault (every write path gives a folder its key.json before anything can open it)
   it doesn't have this gap.
 - **The settings.** `cloakpix.erase-after-failures.v1` shows the setting is on. Whether an emergency passcode
   exists can't be told without a passcode.
+
+## Sealing to a public key (`sealedBox.ts`)
+
+Used for the wrong-passcode photo, which the lock screen writes while no vault is open. A vault that turns it on
+makes an X25519 key pair: the private key goes in that vault's encrypted index, the public key in one device-wide
+Keychain/Keystore item. Each photo is sealed with a fresh X25519 key pair: shared = X25519(ephemeral, recipient),
+key = HKDF-SHA256(shared, salt = ephemeral public ‖ recipient public, info = "cloakpix:sealed-box:v1:" + context),
+then AES-256-GCM with the context as additional data. Stored: ephemeral public key ‖ nonce ‖ ciphertext ‖ tag. Only
+the vault holding the private key can open it; other vaults can't tell which vault that is. X25519 and HKDF come
+from `@noble/curves` and `@noble/hashes`.
 
 ## KDF versions and migration
 
