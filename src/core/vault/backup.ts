@@ -4,7 +4,7 @@ import { Directory, File, FileMode, type FileHandle } from "expo-file-system";
 
 import { isUsableBackupKdf, type BackupKeyInfo } from "@/core/crypto/backup";
 import { bytesToHex, open, randomId, seal, type KdfVersion } from "@/core/crypto/keys";
-import { tempFolder, vaultFolder, vaultsFolder } from "./store";
+import { tempFolder, vaultFolder, vaultsFolder, writeBytesAtomic } from "./store";
 
 /**
  * A vault's backup file. Little-endian throughout, the same on iPhone and Android:
@@ -50,6 +50,25 @@ export class BackupFileError extends Error {
   constructor(reason: BackupFileError["reason"]) {
     super(`Backup: ${reason}`);
     this.reason = reason;
+  }
+}
+
+/**
+ * SAF providers may supply a pipe, which FileHandle (and readableStream) cannot seek.
+ * Expo's native copy falls back to bounded input/output streams for these providers.
+ * Keep that local encrypted copy through header verification and unpacking; the caller owns cleanup.
+ */
+export async function prepareRestoreSource(uri: string, cancelled: () => boolean = () => false): Promise<{ uri: string; temporary: boolean }> {
+  if (!uri.startsWith("content://")) return { uri, temporary: false };
+  const target = new File(tempFolder(), `restore-${randomId()}.cpx`);
+  try {
+    if (cancelled()) throw new BackupFileError("cancelled");
+    await new File(uri).copy(target);
+    if (cancelled()) throw new BackupFileError("cancelled");
+    return { uri: target.uri, temporary: true };
+  } catch (error) {
+    if (target.exists) target.delete();
+    throw error;
   }
 }
 
@@ -250,20 +269,23 @@ export async function readBackupHeader(uri: string): Promise<{ header: BackupHea
 /**
  * Copies a backup's files into a new temporary folder and checks every one against the sealed manifest
  * (and that the index opens). Nothing is put in place here; installRestoredVault() does that.
- * Returns the folder. On any problem the folder is deleted and BackupFileError("damaged") is thrown.
+ * Returns the folder. On any problem the folder is deleted; cancellation is reported as BackupFileError("cancelled").
  */
-export async function unpackBackup(uri: string, master: AESEncryptionKey, onProgress?: Progress): Promise<Directory> {
+export async function unpackBackup(uri: string, master: AESEncryptionKey, onProgress?: Progress, cancelled: () => boolean = () => false): Promise<Directory> {
   const staging = new Directory(tempFolder(), randomId());
   staging.create({ idempotent: true });
   const input = new File(uri).open(FileMode.ReadOnly);
   try {
     const total = input.size ?? 0;
-    await readExact(input, 4);
+    const magic = await readExact(input, 4);
+    if (!MAGIC.every((m, i) => magic[i] === m)) throw new BackupFileError("damaged");
     const headerLength = readU32(await readExact(input, 4));
+    if (headerLength > MAX_HEADER) throw new BackupFileError("damaged");
     await readExact(input, headerLength);
 
     const found = new Map<string, { n: number; h: string }>();
     for (;;) {
+      if (cancelled()) throw new BackupFileError("cancelled");
       const nameLength = readU16(await readExact(input, 2));
       if (nameLength === 0) break;
       const path = fromAscii(await readExact(input, nameLength));
@@ -286,6 +308,7 @@ export async function unpackBackup(uri: string, master: AESEncryptionKey, onProg
       try {
         let left = size;
         while (left > 0) {
+          if (cancelled()) throw new BackupFileError("cancelled");
           const chunk = await readExact(input, Math.min(CHUNK, left));
           await hasher.add(chunk);
           await output.writeBytes(chunk);
@@ -318,6 +341,7 @@ export async function unpackBackup(uri: string, master: AESEncryptionKey, onProg
     } catch {
       throw new BackupFileError("damaged");
     }
+    if (cancelled()) throw new BackupFileError("cancelled");
     return staging;
   } catch (error) {
     if (staging.exists) staging.delete();
@@ -361,5 +385,5 @@ export async function writeBackupSettings(locator: string, master: AESEncryption
     if (file.exists) file.delete();
     return;
   }
-  await file.write(await seal(ascii(asciiJson(settings)), master, SETTINGS_CONTEXT));
+  await writeBytesAtomic(file, await seal(ascii(asciiJson(settings)), master, SETTINGS_CONTEXT));
 }

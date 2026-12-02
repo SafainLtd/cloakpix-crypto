@@ -1,8 +1,8 @@
 import { getRandomBytes, type AESEncryptionKey } from "expo-crypto";
 import { Directory, File, FileMode, Paths } from "expo-file-system";
 
-import { bytesToHex, open, randomId, seal, unwrapItemKey, type ItemKey, type KdfVersion } from "@/core/crypto/keys";
-import { excludeFromBackup } from "../../../modules/vault-native";
+import { bytesToHex, open, randomId, seal, unwrapItemKey, utf8ToBytes, type ItemKey, type KdfVersion } from "@/core/crypto/keys";
+import { excludeFromBackup, writeFileAtomic } from "../../../modules/vault-native";
 
 /**
  * On-disk layout, inside the app's private Documents folder:
@@ -28,8 +28,17 @@ import { excludeFromBackup } from "../../../modules/vault-native";
 
 const vaultsRoot = () => new Directory(Paths.document, "vaults");
 const recoveryRoot = () => new Directory(Paths.document, "recovery");
+const intruderRoot = () => new Directory(Paths.document, "intruder");
 const tempRoot = () => new Directory(Paths.cache, "open");
 const vaultDir = (locator: string) => new Directory(Paths.document, "vaults", locator);
+
+/** Writes bytes atomically via sibling temp file + fsync + rename when native support is available. */
+export async function writeBytesAtomic(file: File, bytes: Uint8Array) {
+  if (await writeFileAtomic(file.uri, bytes)) return;
+  await file.write(bytes);
+}
+
+const writeJsonAtomic = (file: File, value: unknown) => writeBytesAtomic(file, utf8ToBytes(JSON.stringify(value)));
 
 const CHUNK_SIZE = 1024 * 1024;
 // "CPX2": the item's wrapped key, then chunks sealed with that key.
@@ -52,7 +61,13 @@ function concat(...parts: Uint8Array[]) {
   return out;
 }
 
-export type StoredIndex<Item, Folder> = { v: 1; items: Item[]; folders: Folder[] };
+export type StoredIndex<Item, Folder> = {
+  v: 1;
+  items: Item[];
+  folders: Folder[];
+  /** Sealed with the master key and context "recovery-phrase"; absent in older vaults. */
+  recoveryPhrase?: string;
+};
 
 function ensure(dir: Directory) {
   if (!dir.exists) dir.create({ intermediates: true, idempotent: true });
@@ -78,7 +93,7 @@ const ensureVaultDir = (locator: string) => {
  * by builds before the exclusion are covered too. On Android it's a no-op (allowBackup is off).
  */
 export function excludeVaultsFromBackup() {
-  for (const dir of [vaultsRoot(), recoveryRoot()]) {
+  for (const dir of [vaultsRoot(), recoveryRoot(), intruderRoot()]) {
     if (dir.exists) excludeFromBackup(dir.uri);
   }
 }
@@ -116,32 +131,46 @@ export function vaultExists(locator: string) {
 /** `kdf`: the derivation that made the key wrapping it (the current passcode derivation). */
 export async function writeWrappedKey(locator: string, wrapped: string, kdf: KdfVersion) {
   const file = new File(ensureVaultDir(locator), "key.json");
-  await file.write(JSON.stringify({ v: 1, kdf, wrap: wrapped } satisfies KeyFile));
+  await writeJsonAtomic(file, { v: 1, kdf, wrap: wrapped } satisfies KeyFile);
 }
 
 export async function readWrappedKey(locator: string): Promise<string | null> {
   const file = new File(vaultDir(locator), "key.json");
   if (!file.exists) return null;
-  return (JSON.parse(await file.text()) as KeyFile).wrap;
+  try {
+    const data = JSON.parse(await file.text()) as Partial<KeyFile>;
+    return typeof data.wrap === "string" ? data.wrap : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Which derivation wrapped this vault's key, or null if there's no vault here. */
 export async function vaultKdf(locator: string): Promise<KdfVersion | null> {
   const file = new File(vaultDir(locator), "key.json");
   if (!file.exists) return null;
-  return (JSON.parse(await file.text()) as KeyFile).kdf ?? 1;
+  try {
+    return (JSON.parse(await file.text()) as Partial<KeyFile>).kdf ?? 1;
+  } catch {
+    return null;
+  }
 }
 
 /** `wrapped` must come from the current (v2) recovery derivation; the file records that. */
 export async function writeRecoveryPointer(recoveryLocator: string, vaultLocator: string, wrapped: string) {
   const file = new File(ensureRoot(recoveryRoot()), `${recoveryLocator}.json`);
-  await file.write(JSON.stringify({ v: 1, kdf: 2, vault: vaultLocator, wrap: wrapped } satisfies RecoveryFile));
+  await writeJsonAtomic(file, { v: 1, kdf: 2, vault: vaultLocator, wrap: wrapped } satisfies RecoveryFile);
 }
 
 export async function readRecoveryPointer(recoveryLocator: string): Promise<{ vault: string; wrap: string } | null> {
   const file = new File(recoveryRoot(), `${recoveryLocator}.json`);
   if (!file.exists) return null;
-  return JSON.parse(await file.text()) as RecoveryFile;
+  try {
+    const data = JSON.parse(await file.text()) as Partial<RecoveryFile>;
+    return typeof data.vault === "string" && typeof data.wrap === "string" ? { vault: data.vault, wrap: data.wrap } : null;
+  } catch {
+    return null;
+  }
 }
 
 export function deleteRecoveryPointer(recoveryLocator: string) {
@@ -159,7 +188,17 @@ export function moveVault(from: string, to: string) {
 // --- moving vaults to the current KDF ----------------------------------------------------------
 
 async function readJsonFiles<T>(files: File[]): Promise<{ file: File; data: T }[]> {
-  return Promise.all(files.map(async (file) => ({ file, data: JSON.parse(await file.text()) as T })));
+  const settled = await Promise.all(
+    files.map(async (file) => {
+      try {
+        return { file, data: JSON.parse(await file.text()) as T };
+      } catch {
+        // One damaged metadata file must never prevent other vaults from opening.
+        return null;
+      }
+    }),
+  );
+  return settled.filter((entry): entry is { file: File; data: T } => entry !== null);
 }
 
 function vaultKeyFiles() {
@@ -195,7 +234,7 @@ export async function legacyRecoveryPointersRemain() {
  */
 export async function retargetRecoveryPointers(from: string, to: string) {
   for (const { file, data } of await readJsonFiles<RecoveryFile>(recoveryFiles())) {
-    if (data.vault === from) await file.write(JSON.stringify({ ...data, vault: to }));
+    if (data.vault === from) await writeJsonAtomic(file, { ...data, vault: to });
   }
 }
 
@@ -225,7 +264,7 @@ export async function findVaultByMasterKey(key: AESEncryptionKey, likely?: strin
 export async function writeIndex<I, F>(locator: string, key: AESEncryptionKey, index: StoredIndex<I, F>) {
   const bytes = asciiBytes(asciiJson(index));
   const file = new File(ensureVaultDir(locator), "index.enc");
-  await file.write(await seal(bytes, key, "index"));
+  await writeBytesAtomic(file, await seal(bytes, key, "index"));
 }
 
 export async function readIndex<I, F>(locator: string, key: AESEncryptionKey): Promise<StoredIndex<I, F>> {
@@ -319,22 +358,32 @@ export async function decryptToTemp(locator: string, master: AESEncryptionKey, i
   try {
     const magic = input.readBytesSync(4);
     let key: AESEncryptionKey;
-    if (startsWith(magic, MAGIC)) {
-      const wrapped = await input.readBytes(readU32(input.readBytesSync(4)));
+    if (magic.length === 4 && startsWith(magic, MAGIC)) {
+      const wrappedLenBytes = input.readBytesSync(4);
+      if (wrappedLenBytes.length !== 4) throw new Error("Truncated Cloakpix file");
+      const wrappedLen = readU32(wrappedLenBytes);
+      if (wrappedLen < 28 || wrappedLen > 256) throw new Error("Damaged Cloakpix file");
+      const wrapped = await input.readBytes(wrappedLen);
+      if (wrapped.length !== wrappedLen) throw new Error("Truncated Cloakpix file");
       key = await unwrapItemKey(wrapped, master, id);
-    } else if (startsWith(magic, MAGIC_V1)) {
+    } else if (magic.length === 4 && startsWith(magic, MAGIC_V1)) {
       key = master;
     } else {
       throw new Error("Not a Cloakpix file");
     }
     let index = 0;
     while ((input.offset ?? size) < size) {
-      const length = readU32(input.readBytesSync(4));
+      const lenBytes = input.readBytesSync(4);
+      if (lenBytes.length !== 4) throw new Error("Truncated Cloakpix file");
+      const length = readU32(lenBytes);
+      if (length < 28 || length > CHUNK_SIZE + 28) throw new Error("Damaged Cloakpix file");
       const sealed = await input.readBytes(length);
+      if (sealed.length !== length) throw new Error("Truncated Cloakpix file");
       const last = (input.offset ?? size) >= size;
       output.writeBytesSync(await open(sealed, key, `${id}:${index}:${last ? 1 : 0}`));
       index++;
     }
+    if (index === 0) throw new Error("Truncated Cloakpix file");
   } catch (error) {
     output.close();
     target.delete();
@@ -508,7 +557,22 @@ export function purgeShreddedFolders() {
 /** Deletes every decrypted temporary copy. Called on lock and on launch. */
 export function wipeTemp() {
   const dir = tempRoot();
-  if (dir.exists) dir.delete();
+  if (!dir.exists) return;
+  try {
+    dir.delete();
+  } catch {
+    try {
+      for (const entry of dir.list()) {
+        try {
+          entry.delete();
+        } catch {
+          // Busy handle: retried on next lock or launch.
+        }
+      }
+    } catch {
+      // Directory unavailable; retried on next launch.
+    }
+  }
 }
 
 /** Dev reset: removes every vault and recovery pointer on this device. */

@@ -35,9 +35,14 @@ async function boxKey(shared: Uint8Array, ephemeralPublic: Uint8Array, recipient
 
 export async function sealToPublicKey(recipientPublic: Uint8Array, plaintext: Uint8Array, context: string) {
   const ephemeral = getRandomBytes(32);
-  const ephemeralPublic = x25519.getPublicKey(ephemeral);
-  const key = await boxKey(x25519.getSharedSecret(ephemeral, recipientPublic), ephemeralPublic, recipientPublic, context);
-  ephemeral.fill(0);
+  let key: Awaited<ReturnType<typeof boxKey>>;
+  let ephemeralPublic: Uint8Array;
+  try {
+    ephemeralPublic = x25519.getPublicKey(ephemeral);
+    key = await boxKey(x25519.getSharedSecret(ephemeral, recipientPublic), ephemeralPublic, recipientPublic, context);
+  } finally {
+    ephemeral.fill(0);
+  }
   return concatBytes(ephemeralPublic, await seal(plaintext, key, context));
 }
 

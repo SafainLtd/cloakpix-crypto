@@ -5,7 +5,7 @@ import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from "@noble/hashes/
 import { AESEncryptionKey, AESSealedData, aesDecryptAsync, aesEncryptAsync, getRandomBytes } from "expo-crypto";
 import * as SecureStore from "expo-secure-store";
 
-import { argon2id, hardwareKeyLevel, hardwareKeyMix } from "../../../modules/vault-native";
+import { argon2id, deleteHardwareKey, hardwareKeyLevel, hardwareKeyMix } from "../../../modules/vault-native";
 
 /**
  * Which key derivation made a vault's keys. Recorded next to each wrapped key on disk.
@@ -44,23 +44,45 @@ const DEVICE_SECRET_KEY = "cloakpix.device-secret.v1";
 const secureOptions = { keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY };
 
 let deviceSecret: Uint8Array | null = null;
+let deviceSecretPending: Promise<Uint8Array> | null = null;
+let deviceSecretGeneration = 0;
 
 /** 32 random bytes created on first use and kept in the Keychain / Keystore (this device only). */
 async function getDeviceSecret(): Promise<Uint8Array> {
   if (deviceSecret) return deviceSecret;
-  const stored = await SecureStore.getItemAsync(DEVICE_SECRET_KEY, secureOptions);
-  if (stored) {
-    deviceSecret = hexToBytes(stored);
-  } else {
-    deviceSecret = getRandomBytes(32);
-    await SecureStore.setItemAsync(DEVICE_SECRET_KEY, bytesToHex(deviceSecret), secureOptions);
+  if (deviceSecretPending) return deviceSecretPending;
+  const generation = deviceSecretGeneration;
+  const load = (async () => {
+    const stored = await SecureStore.getItemAsync(DEVICE_SECRET_KEY, secureOptions);
+    if (stored) {
+      const secret = hexToBytes(stored);
+      if (generation === deviceSecretGeneration) deviceSecret = secret;
+      return secret;
+    }
+    const created = getRandomBytes(32);
+    await SecureStore.setItemAsync(DEVICE_SECRET_KEY, bytesToHex(created), secureOptions);
+    if (generation === deviceSecretGeneration) deviceSecret = created;
+    return created;
+  })();
+  deviceSecretPending = load;
+  try {
+    return await load;
+  } finally {
+    if (deviceSecretPending === load) deviceSecretPending = null;
   }
-  return deviceSecret;
 }
 
 export async function forgetDeviceSecret() {
+  deviceSecretGeneration++;
+  deviceSecretPending = null;
+  deviceSecret?.fill(0);
   deviceSecret = null;
   await SecureStore.deleteItemAsync(DEVICE_SECRET_KEY, secureOptions);
+}
+
+/** Deletes the device's hardware key on full erase so prior passcode derivations cannot be recomputed. */
+export async function forgetHardwareKey() {
+  await deleteHardwareKey().catch(() => {});
 }
 
 /** The slow part: Argon2id (v2, and the first step of v3) or v1's PBKDF2. 64 bytes. */
@@ -113,13 +135,16 @@ export async function deriveFromPasscode(passcode: string, older: readonly KdfVe
   const versions = [current, ...[...new Set(older)].filter((v) => v < current).sort((a, b) => b - a)];
   const argon = await stretch(passcode, "passcode", 2);
   const keys: DerivedSecrets[] = [];
-  for (const kdf of versions) {
-    if (kdf === 3) keys.push(await secretsFrom(await bindToHardware(argon), 3));
-    else if (kdf === 2) keys.push(await secretsFrom(argon.slice(), 2));
-    else keys.push(await secretsFrom(await stretch(passcode, "passcode", 1), 1));
+  try {
+    for (const kdf of versions) {
+      if (kdf === 3) keys.push(await secretsFrom(await bindToHardware(argon), 3));
+      else if (kdf === 2) keys.push(await secretsFrom(argon.slice(), 2));
+      else keys.push(await secretsFrom(await stretch(passcode, "passcode", 1), 1));
+    }
+    return keys as [DerivedSecrets, ...DerivedSecrets[]];
+  } finally {
+    argon.fill(0);
   }
-  argon.fill(0);
-  return keys as [DerivedSecrets, ...DerivedSecrets[]];
 }
 
 /**
@@ -148,12 +173,22 @@ export type ItemKey = { key: AESEncryptionKey; wrapped: Uint8Array };
 
 export async function newItemKey(master: AESEncryptionKey, itemId: string): Promise<ItemKey> {
   const key = await AESEncryptionKey.generate();
-  return { key, wrapped: await seal(await key.bytes(), master, `item-key:${itemId}`) };
+  const raw = (await key.bytes()) as Uint8Array;
+  try {
+    return { key, wrapped: await seal(raw, master, `item-key:${itemId}`) };
+  } finally {
+    raw.fill(0);
+  }
 }
 
 /** Throws if the master key is wrong or the wrapped key was changed or belongs to another item. */
 export async function unwrapItemKey(wrapped: Uint8Array, master: AESEncryptionKey, itemId: string): Promise<AESEncryptionKey> {
-  return AESEncryptionKey.import(await open(wrapped, master, `item-key:${itemId}`));
+  const raw = await open(wrapped, master, `item-key:${itemId}`);
+  try {
+    return await AESEncryptionKey.import(raw);
+  } finally {
+    raw.fill(0);
+  }
 }
 
 /** AES-256-GCM. Output is nonce ‖ ciphertext ‖ tag. `context` is bound in as additional data. */
@@ -169,13 +204,23 @@ export async function open(combined: Uint8Array, key: AESEncryptionKey, context:
 }
 
 export async function wrapMasterKey(master: AESEncryptionKey, wrapKey: AESEncryptionKey): Promise<string> {
-  return bytesToHex(await seal(await master.bytes(), wrapKey, "master-key"));
+  const raw = (await master.bytes()) as Uint8Array;
+  try {
+    return bytesToHex(await seal(raw, wrapKey, "master-key"));
+  } finally {
+    raw.fill(0);
+  }
 }
 
 /** Returns null when the wrapping key is wrong (wrong passcode or phrase). */
 export async function unwrapMasterKey(wrapped: string, wrapKey: AESEncryptionKey): Promise<AESEncryptionKey | null> {
   try {
-    return await AESEncryptionKey.import(await open(hexToBytes(wrapped), wrapKey, "master-key"));
+    const raw = await open(hexToBytes(wrapped), wrapKey, "master-key");
+    try {
+      return await AESEncryptionKey.import(raw);
+    } finally {
+      raw.fill(0);
+    }
   } catch {
     return null;
   }

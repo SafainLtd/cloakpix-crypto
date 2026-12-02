@@ -6,11 +6,16 @@
 
 #include "argon2.h"
 
+static void wipe_bytes(void *ptr, size_t len) {
+  volatile uint8_t *p = (volatile uint8_t *)ptr;
+  while (len--) *p++ = 0;
+}
+
 JNIEXPORT jbyteArray JNICALL
 Java_expo_modules_vaultnative_Argon2_hash(JNIEnv *env, jclass cls, jbyteArray password, jbyteArray salt,
                                           jint iterations, jint memory_kib, jint parallelism, jint length) {
   (void)cls;
-  if (iterations <= 0 || parallelism <= 0 || memory_kib < 8 * parallelism || length < 16) return NULL;
+  if (iterations <= 0 || parallelism <= 0 || parallelism > 0x00ffffff || (int64_t)memory_kib < (int64_t)8 * parallelism || length < 16) return NULL;
 
   jsize pwd_len = (*env)->GetArrayLength(env, password);
   jsize salt_len = (*env)->GetArrayLength(env, salt);
@@ -32,12 +37,12 @@ Java_expo_modules_vaultnative_Argon2_hash(JNIEnv *env, jclass cls, jbyteArray pa
 
   // Wipe the passcode copy and the derived key before handing the memory back.
   if (pwd) {
-    memset(pwd, 0, (size_t)pwd_len);
+    wipe_bytes(pwd, (size_t)pwd_len);
     (*env)->ReleaseByteArrayElements(env, password, pwd, JNI_ABORT);
   }
   if (salt_bytes) (*env)->ReleaseByteArrayElements(env, salt, salt_bytes, JNI_ABORT);
   if (out) {
-    memset(out, 0, (size_t)length);
+    wipe_bytes(out, (size_t)length);
     free(out);
   }
   return result;

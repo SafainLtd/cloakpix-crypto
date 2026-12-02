@@ -1,8 +1,8 @@
 # Encryption layer
 
 `keys.ts` (key derivation and AES-GCM), `phrase.ts` (recovery words), `backup.ts` (the backup key),
-`../vault/store.ts` (files on disk) and `../vault/backup.ts` (backup files).
-Argon2id, the hardware key and backup exclusion are native, in the local Expo module `modules/vault-native`.
+`sealedBox.ts` (X25519 sealed boxes), `../vault/store.ts` (files on disk) and `../vault/backup.ts` (backup files).
+Argon2id, the hardware key, backup exclusion, monotonic timers and atomic writes are native, in the local Expo module `modules/vault-native`.
 Screens never import these directly; they go through `src/features/vault/*`.
 
 **Open source.** This folder, `src/core/vault/store.ts`, `src/core/vault/backup.ts` and `modules/vault-native`
@@ -50,7 +50,10 @@ published, so keep this README to how the encryption works: business notes go in
 5. **Recovery phrase.** Nine words from the BIP-39 English list (99 bits), run through Argon2id with the
    device secret (`cloakpix:recovery:v2`, no hardware key), unwrap the master key. 99 bits can't be
    guessed anyway, and leaving the chip out means the phrase still opens the vault if the hardware key is
-   ever lost. Recovering moves the vault to the new passcode's locator.
+   ever lost. Recovering moves the vault to the new passcode's locator. New vaults also save the words
+   inside `index.enc`, sealed with the master key and the `recovery-phrase` context. Settings requires
+   passcode re-entry to show them again; displayed words are cleared on lock and screen exit. Older
+   vaults without this field still need their written copy.
 6. **Changing the passcode** (`changePasscode` in `features/vault/session.ts`): the current passcode is
    checked (wrong tries count toward the lockout). Then the vault's recovery file is pointed at the new
    locator (its wrap and `kdf` are left as they are), the folder is renamed to it, and the master key is
@@ -70,10 +73,10 @@ published, so keep this README to how the encryption works: business notes go in
    item's name, in a folder of its own. Before it's shared, its location is removed in place (unless
    Remove location when sharing is off); the iOS ImageIO fallback writes its temporary file next to the
    copy, in the same folder, so it's deleted with it. The vault's encrypted copy keeps its location.
-   See "Location in files that leave the vault" in `docs/ARCHITECTURE.md`.
-10. **Vaults stay out of OS backups.** iOS: `vaults/` and `recovery/` carry `NSURLIsExcludedFromBackupKey` (set
+10. **Vaults stay out of OS backups.** iOS: `vaults/`, `recovery/` and `intruder/` carry `NSURLIsExcludedFromBackupKey` (set
    when they're created and again on every launch), so they stay out of iCloud and computer backups. Android:
-   `allowBackup: false`. The files couldn't be opened from an OS backup anyway (the device secret is
+   `allowBackup: false` and Android 12+ data-extraction rules exclude every app-storage domain from
+   cloud backup and device transfer. The files couldn't be opened from an OS backup anyway (the device secret is
    `THIS_DEVICE_ONLY`); leaving them out saves iCloud space and keeps a restored phone from showing a vault no
    passcode opens. The only way a vault leaves the phone is the optional backup below.
 
@@ -103,10 +106,14 @@ Off until the person turns it on. Code: `backup.ts` (key), `../vault/backup.ts` 
   with the master key (context `backup-manifest`) listing each path, size and hash (SHA-256 over the native
   SHA-256 of each 1 MB chunk). Files are streamed in 1 MB chunks both ways; videos never sit in memory whole.
   The format is the same on iPhone and Android.
-- **Saving.** The file is written to `Caches/open/` (deleted on lock and on launch), shared with the system share
-  sheet (Save to Files / iCloud Drive / Google Drive / AirDrop / a computer) inside `withAutoLockPaused`, then
-  deleted. The vault must still be open when the sheet closes (`isVaultOpen()`); writing stops if it locks.
-  The share sheet doesn't report whether the file was saved, so the date is recorded when it closes.
+- **Saving (manual and automatic).** For a manual backup, the file is written to `Caches/open/` (deleted on
+  lock and on launch), shared with the system share sheet (Save to Files / iCloud Drive / Google Drive /
+  AirDrop / a computer) inside `withAutoLockPaused`, then deleted. The vault must still be open when the
+  sheet closes (`isVaultOpen()`); writing stops if it locks. The share sheet doesn't report whether the file
+  was saved, so the date is recorded when it closes. For automatic backups (Pro), the person picks a folder
+  (iCloud Drive, Files, Google Drive, or a folder on the device); Cloakpix keeps a security-scoped bookmark
+  (iOS) or persisted SAF tree URI (Android) inside `backup.enc`, writes the same encrypted `.bak` file on a
+  daily or weekly schedule when the vault is opened, and replaces same-day files atomically via a temp file.
 - **Restoring** ("Restore from a backup" on the welcome and recover screens): pick the file, type the phrase,
   set a new 6-digit passcode. The header's KDF parameters are bounds-checked first (a file can't ask for
   gigabytes of memory). The phrase unwraps the master key; a vault this key already opens on this phone is
@@ -119,7 +126,6 @@ Off until the person turns it on. Code: `backup.ts` (key), `../vault/backup.ts` 
   vaults on this phone; a backup file saved elsewhere still opens with its recovery phrase. An emergency
   passcode's folder never opens with a restored master key (its index is sealed with a derived key), so it
   isn't mistaken for the vault being restored.
-- **Not built:** automatic backups to iCloud Drive / Google Drive (see Known limits).
 
 ## Emergency passcode and erasing
 
@@ -179,6 +185,22 @@ still there, and the next launch finishes the wipe in `hydrate`, before the lock
 vault (every write path gives a folder its key.json before anything can open it), so `anyVaultExists` and
 `countVaults` ignore them.
 
+### Security timers and transient authorization
+
+Lockout delays and the passcode-check idle reset use native monotonic elapsed time, including sleep,
+paired with a boot identifier (`modules/vault-native`, `features/security/securityTime.ts`). Changing the
+wall clock cannot shorten or lengthen an active wait. A reboot or an unknown/legacy clock record preserves
+the attempt count and rearms an active delay capped at 15 minutes (expired waits are cleared once they end).
+The 24-hour probe-counter reset requires measured idle time in the same known boot; time spent across an
+unverified reboot is not credited. On iOS, where `kern.bootsessionuuid` may be sandbox-restricted, the boot
+identifier falls back to `kern.boottime` with small NTP drift tolerance, or a process identifier as a last
+resort.
+
+Pending Recovery / Restore master keys are discarded on background and screen exit, including while the
+app is already locked or still in setup. Async verification, unpacking and index reads check cancellation
+before publishing authorization or opening a vault. An interrupted disk commit finishes key publication
+for consistency but never grants an unlocked session; the next entry requires authentication.
+
 ### Erase after 10 wrong passcodes — free, off by default
 
 - **Where the setting lives.** One device-wide flag in the Keychain / Keystore
@@ -189,9 +211,9 @@ vault (every write path gives a folder its key.json before anything can open it)
   screen, and the current-passcode step of changing a passcode or setting an emergency passcode). The waits
   still apply (30 s after the 5th, up to 15 min). From the 5th wrong try the lock screen says how many tries
   are left before everything is erased, so the owner isn't caught out.
-- **What it does.** `wipeVaults` with nothing kept, then the device secret is deleted (so no passcode or
-  phrase derives the old keys again), the lockout is reset, the setting is turned off, and the app returns
-  to setup. The disguise is left as it is.
+- **What it does.** `wipeVaults` with nothing kept, then the device secret and hardware key are deleted (so
+  no passcode or phrase derives the old keys again), the lockout is reset, the setting is turned off, and the
+  app returns to setup. The disguise is left as it is.
 - With the calculator disguise, only a 6-digit number followed by = with no sum pending counts as a try.
 
 ### What a forensic copy can still show
@@ -267,12 +289,9 @@ on disk still records it (`vaultKdfsOnDisk()`):
   dates show which vaults were opened since an update. Padding with dummy folders would hide the count.
 - **Streaming playback.** Videos are decrypted to a temporary file before playing. Streaming decryption
   needs a custom AVPlayer resource loader / ExoPlayer data source.
-- **Automatic backups and sync.** Backups are manual: the person makes one and saves it with the share sheet.
-  Next: write the same file on a schedule to the app's iCloud Drive container (iOS) or Google Drive (Android).
-  The phrase-wrapped key is already saved in each vault (`backup.enc`), so no phrase is needed for that. Sync
-  between phones isn't planned yet.
-- **Backups record the date when the share sheet closes**, even if the person cancelled it there (the sheet
-  doesn't say). A folder picker on Android (`Directory.pickDirectoryAsync`) would let it confirm the save.
-- **Android device-to-device transfer.** `allowBackup: false` stops Google cloud backups, but on Android 12+
-  a phone-to-phone transfer can still copy app files unless `dataExtractionRules` excludes them. They'd be
-  unopenable (the Keystore key doesn't move), but they'd show as locked vaults on the new phone.
+- **Automatic backups and sync.** Automatic backups write to a folder the person chose (such as iCloud Drive,
+  Files, or Google Drive) when the vault is opened on a daily or weekly schedule. Background backups while
+  locked and two-way sync between phones are not built.
+- **Manual backups record the date when the share sheet closes**, even if the person cancelled it there (the
+  share sheet doesn't say). Automatic backups write directly to the chosen folder and only record success
+  after the file is written.

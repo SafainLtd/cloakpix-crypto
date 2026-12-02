@@ -22,6 +22,7 @@ Pod::Spec.new do |s|
     'cpp/argon2/src/blake2/*.{c,h}',
   ]
   s.public_header_files = 'cpp/argon2/include/argon2.h'
+  s.resource_bundles = { 'VaultNative_privacy' => ['ios/PrivacyInfo.xcprivacy'] }
   s.pod_target_xcconfig = {
     'DEFINES_MODULE' => 'YES',
     'SWIFT_COMPILATION_MODE' => 'wholemodule',

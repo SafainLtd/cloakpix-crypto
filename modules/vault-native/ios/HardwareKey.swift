@@ -39,6 +39,19 @@ enum HardwareKey {
     try sharedSecret(with: point(for: input)).withUnsafeBytes { Data($0) }
   }
 
+  /// Deletes the stored hardware key blob so prior passcode derivations can never be recomputed.
+  static func delete() throws {
+    let query: [CFString: Any] = [
+      kSecClass: kSecClassGenericPassword,
+      kSecAttrService: service,
+      kSecAttrAccount: account,
+    ]
+    let status = SecItemDelete(query as CFDictionary)
+    guard status == errSecSuccess || status == errSecItemNotFound else {
+      throw HardwareKeyException("Keychain delete failed (\(status))")
+    }
+  }
+
   private static func sharedSecret(with point: P256.KeyAgreement.PublicKey) throws -> SharedSecret {
     #if targetEnvironment(simulator)
     let key: P256.KeyAgreement.PrivateKey

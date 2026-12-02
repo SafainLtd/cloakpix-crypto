@@ -1,9 +1,12 @@
 import { requireOptionalNativeModule } from "expo";
 
 type VaultNativeModule = {
+  securityClock(): SecurityClock;
   argon2id(password: Uint8Array, salt: Uint8Array, iterations: number, memoryKiB: number, parallelism: number, length: number): Promise<Uint8Array>;
   hardwareKeyLevel(): Promise<HardwareKeyLevel | null>;
   hardwareKeyMix(input: Uint8Array): Promise<Uint8Array>;
+  deleteHardwareKey(): Promise<void>;
+  writeFileAtomic(uri: string, data: Uint8Array): Promise<void>;
   excludeFromBackup(uri: string): boolean;
   isExcludedFromBackup(uri: string): boolean;
   imageHasLocation(uri: string): Promise<boolean>;
@@ -19,6 +22,17 @@ export type HardwareKeyLevel = "secure-enclave" | "strongbox" | "tee" | "softwar
 
 // Optional so the web bundle still loads; there's no native code (and no vault) on web.
 const VaultNative = requireOptionalNativeModule<VaultNativeModule>("VaultNative");
+
+/** Native elapsed time including sleep, paired with an OS boot identifier. Never sent off-device. */
+export type SecurityClock = { uptimeMs: number; bootId: string };
+const runtimeBootId = `runtime-${Math.random().toString(36).slice(2)}`;
+
+export function securityClock(): SecurityClock {
+  if (VaultNative?.securityClock) return VaultNative.securityClock();
+  // Web / an older development binary: process-local monotonic time. Persisted waits rearm on
+  // every new JS runtime, so missing native support cannot turn a date change into a bypass.
+  return { uptimeMs: globalThis.performance?.now() ?? 0, bootId: runtimeBootId };
+}
 
 export type Argon2Params = { iterations: number; memoryKiB: number; parallelism: number; length: number };
 
@@ -40,6 +54,18 @@ export async function hardwareKeyLevel(): Promise<HardwareKeyLevel | null> {
 export function hardwareKeyMix(input: Uint8Array): Promise<Uint8Array> {
   if (!VaultNative) throw new Error("There's no hardware key on this platform.");
   return VaultNative.hardwareKeyMix(input);
+}
+
+/** Deletes the phone's hardware key on full erase so prior derivations can never be recomputed. */
+export async function deleteHardwareKey(): Promise<void> {
+  if (VaultNative?.deleteHardwareKey) await VaultNative.deleteHardwareKey();
+}
+
+/** Writes a file via a sibling temporary file + fsync + atomic rename when native support is present. */
+export async function writeFileAtomic(uri: string, data: Uint8Array): Promise<boolean> {
+  if (!VaultNative?.writeFileAtomic) return false;
+  await VaultNative.writeFileAtomic(uri, data);
+  return true;
 }
 
 /** iOS: keeps a file or folder (and everything in it) out of iCloud and computer backups. Android: no-op (allowBackup is off). */

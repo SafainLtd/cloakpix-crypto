@@ -7,6 +7,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyInfo
 import android.security.keystore.KeyProperties
 import java.security.KeyStore
+import java.security.GeneralSecurityException
 import java.security.ProviderException
 import javax.crypto.KeyGenerator
 import javax.crypto.Mac
@@ -36,6 +37,13 @@ internal object HardwareKey {
     return mac.doFinal(input)
   }
 
+  /** Deletes the Keystore hardware key so prior passcode derivations can never be recomputed. */
+  @Synchronized
+  fun delete() {
+    val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+    if (store.containsAlias(ALIAS)) store.deleteEntry(ALIAS)
+  }
+
   private fun key(context: Context): SecretKey {
     val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
     (store.getKey(ALIAS, null) as SecretKey?)?.let { return it }
@@ -46,6 +54,9 @@ internal object HardwareKey {
         return generate(strongBox = true)
       } catch (e: ProviderException) {
         // StrongBoxUnavailableException, or StrongBox refused the key: use the TEE.
+      } catch (e: GeneralSecurityException) {
+        // Some Android 9–11 HALs reject StrongBox parameters with a checked exception
+        // (including InvalidAlgorithmParameterException), rather than ProviderException.
       }
     }
     return generate(strongBox = false)

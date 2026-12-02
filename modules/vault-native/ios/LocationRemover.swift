@@ -33,10 +33,11 @@ enum LocationRemover {
     guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions) else {
       throw LocationRemoverError.unreadable
     }
-    guard imageHasLocation(source) else { return false }
     guard let type = CGImageSourceGetType(source), let cleaned = metadataWithoutLocation(source) else {
       throw LocationRemoverError.unsupportedFormat
     }
+    // Compressed PNG iTXt XMP cannot be inspected in JS, so allow rewriting PNGs even when ImageIO sees no GPS.
+    guard imageHasLocation(source) || (type as String) == "public.png" else { return false }
     // kCGImageMetadataShouldExcludeGPS isn't used alone: ImageIO ignores it for HEIC, PNG and TIFF,
     // and for some JPEGs it drops all EXIF, orientation included.
     let orientation = orientationOf(source)

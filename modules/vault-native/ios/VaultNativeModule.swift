@@ -1,5 +1,6 @@
 import ExpoModulesCore
 import Foundation
+import Darwin
 
 /**
  Native pieces of the vault that JS can't do well:
@@ -19,12 +20,29 @@ public class VaultNativeModule: Module {
   private let argon2Queue = DispatchQueue(label: "com.cloakpix.argon2", qos: .userInitiated)
   // Serial, so two calls never both make the hardware key.
   private let hardwareKeyQueue = DispatchQueue(label: "com.cloakpix.hardware-key", qos: .userInitiated)
+  private let clockBootId = securityBootId()
+  private let clockTimebase: mach_timebase_info_data_t = {
+    var info = mach_timebase_info_data_t()
+    mach_timebase_info(&info)
+    return info
+  }()
 
   public func definition() -> ModuleDefinition {
     Name("VaultNative")
 
+    Function("securityClock") { () -> [String: Any] in
+      // Unlike wall time (or mach_absolute_time), this includes time spent asleep.
+      let milliseconds = Double(mach_continuous_time()) * Double(self.clockTimebase.numer) / Double(self.clockTimebase.denom) / 1_000_000
+      return ["uptimeMs": milliseconds, "bootId": self.clockBootId]
+    }
+
     AsyncFunction("argon2id") { (password: Data, salt: Data, iterations: Int, memoryKiB: Int, parallelism: Int, length: Int) throws -> Data in
-      guard iterations > 0, memoryKiB >= 8 * parallelism, parallelism > 0, length >= 16 else {
+      guard iterations > 0, parallelism > 0, parallelism <= 0x00ffffff, length >= 16,
+            let iter = UInt32(exactly: iterations),
+            let mem = UInt32(exactly: memoryKiB),
+            let lanes = UInt32(exactly: parallelism),
+            Int64(memoryKiB) >= Int64(8) * Int64(parallelism)
+      else {
         throw Argon2Exception("invalid parameters")
       }
       var output = Data(count: length)
@@ -32,7 +50,7 @@ public class VaultNativeModule: Module {
         password.withUnsafeBytes { pwd in
           salt.withUnsafeBytes { saltBytes in
             argon2id_hash_raw(
-              UInt32(iterations), UInt32(memoryKiB), UInt32(parallelism),
+              iter, mem, lanes,
               pwd.baseAddress, pwd.count,
               saltBytes.baseAddress, saltBytes.count,
               out.baseAddress, out.count
@@ -56,6 +74,29 @@ public class VaultNativeModule: Module {
       return try HardwareKey.mix(input)
     }
     .runOnQueue(hardwareKeyQueue)
+
+    AsyncFunction("deleteHardwareKey") { () throws -> Void in
+      try HardwareKey.delete()
+    }
+    .runOnQueue(hardwareKeyQueue)
+
+    AsyncFunction("writeFileAtomic") { (uri: String, data: Data) throws -> Void in
+      let url = try fileURL(uri)
+      let tmp = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).tmp-\(UUID().uuidString)")
+      do {
+        try data.write(to: tmp)
+        if let handle = try? FileHandle(forWritingTo: tmp) {
+          defer { try? handle.close() }
+          try? handle.synchronize()
+        }
+        if rename(tmp.path, url.path) != 0 {
+          throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+      } catch {
+        try? FileManager.default.removeItem(at: tmp)
+        throw error
+      }
+    }
 
     Function("excludeFromBackup") { (uri: String) throws -> Bool in
       var url = try fileURL(uri)
@@ -82,6 +123,29 @@ public class VaultNativeModule: Module {
       try LocationRemover.removeFromImage(at: try fileURL(uri))
     }
   }
+}
+
+private func securityBootId() -> String {
+  // Prefer kern.bootsessionuuid when available; in the iOS app sandbox it is typically blocked,
+  // so fall back to kern.boottime (covered by NSPrivacyAccessedAPICategorySystemBootTime 35F9.1),
+  // which stays stable across restarts in the same boot and shifts if the wall clock is tampered with.
+  var size = 0
+  if sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0, size > 1 {
+    var bytes = [CChar](repeating: 0, count: size + 1)
+    let result = bytes.withUnsafeMutableBytes { buffer in
+      sysctlbyname("kern.bootsessionuuid", buffer.baseAddress, &size, nil, 0)
+    }
+    if result == 0 {
+      let identifier = String(cString: bytes)
+      if !identifier.isEmpty { return identifier }
+    }
+  }
+  var bootTime = timeval()
+  var bootSize = MemoryLayout<timeval>.stride
+  if sysctlbyname("kern.boottime", &bootTime, &bootSize, nil, 0) == 0, bootTime.tv_sec > 0 {
+    return "boottime-\(bootTime.tv_sec)"
+  }
+  return UUID().uuidString
 }
 
 private func fileURL(_ uri: String) throws -> URL {

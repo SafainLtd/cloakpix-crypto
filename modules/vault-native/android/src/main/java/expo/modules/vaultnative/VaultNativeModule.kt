@@ -2,11 +2,18 @@ package expo.modules.vaultnative
 
 import android.content.Context
 import android.net.Uri
+import android.os.Build
+import android.os.SystemClock
+import android.provider.Settings
 import expo.modules.kotlin.exception.CodedException
 import expo.modules.kotlin.exception.Exceptions
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.UUID
 
 /**
  * Native pieces of the vault that JS can't do well. See ios/VaultNativeModule.swift.
@@ -19,15 +26,31 @@ class VaultNativeModule : Module() {
   private val argon2Lock = Any()
   private val context: Context
     get() = appContext.reactContext ?: throw Exceptions.ReactContextLost()
+  private val clockBootId: String by lazy {
+    try {
+      "android-${Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT)}"
+    } catch (_: Exception) {
+      // No boot identifier: never trust a persisted deadline from another process.
+      UUID.randomUUID().toString()
+    }
+  }
 
   override fun definition() = ModuleDefinition {
     Name("VaultNative")
 
+    Function("securityClock") {
+      mapOf("uptimeMs" to SystemClock.elapsedRealtime().toDouble(), "bootId" to clockBootId)
+    }
+
     AsyncFunction("argon2id") { password: ByteArray, salt: ByteArray, iterations: Int, memoryKiB: Int, parallelism: Int, length: Int ->
       // One at a time, so two unlock attempts never hold 2 × 128 MiB at once.
-      synchronized(argon2Lock) {
-        Argon2.hash(password, salt, iterations, memoryKiB, parallelism, length)
-      } ?: throw CodedException("ERR_ARGON2", "Argon2id failed", null)
+      try {
+        synchronized(argon2Lock) {
+          Argon2.hash(password, salt, iterations, memoryKiB, parallelism, length)
+        } ?: throw CodedException("ERR_ARGON2", "Argon2id failed", null)
+      } finally {
+        password.fill(0)
+      }
     }
 
     // The passcode's Keystore step (HardwareKey.kt).
@@ -36,6 +59,28 @@ class VaultNativeModule : Module() {
     AsyncFunction("hardwareKeyMix") { input: ByteArray ->
       if (input.size < 32) throw CodedException("ERR_HARDWARE_KEY", "input too short", null)
       HardwareKey.mix(context, input)
+    }
+
+    AsyncFunction("deleteHardwareKey") { HardwareKey.delete() }
+
+    AsyncFunction("writeFileAtomic") { uri: String, data: ByteArray ->
+      val target = fileOf(uri)
+      val parent = target.parentFile ?: throw CodedException("ERR_FILE_URI", "No parent directory: $uri", null)
+      val tmp = File(parent, ".${target.name}.tmp-${UUID.randomUUID()}")
+      try {
+        FileOutputStream(tmp).use { out ->
+          out.write(data)
+          out.fd.sync()
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } else if (!tmp.renameTo(target)) {
+          throw CodedException("ERR_ATOMIC_WRITE", "Atomic rename failed", null)
+        }
+      } catch (e: Exception) {
+        tmp.delete()
+        throw e
+      }
     }
 
     Function("excludeFromBackup") { _: String -> true }

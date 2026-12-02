@@ -60,15 +60,25 @@ async function backupKey(words: string[], kdf: BackupKdf, salt: Uint8Array): Pro
 export async function newBackupKeyInfo(words: string[], master: AESEncryptionKey): Promise<BackupKeyInfo> {
   const salt = getRandomBytes(16);
   const key = await backupKey(words, BACKUP_KDF, salt);
-  const wrap = bytesToHex(await seal(await master.bytes(), key, MASTER_KEY_CONTEXT));
-  return { kdf: BACKUP_KDF, salt: bytesToHex(salt), wrap };
+  const raw = (await master.bytes()) as Uint8Array;
+  try {
+    const wrap = bytesToHex(await seal(raw, key, MASTER_KEY_CONTEXT));
+    return { kdf: BACKUP_KDF, salt: bytesToHex(salt), wrap };
+  } finally {
+    raw.fill(0);
+  }
 }
 
 /** The master key inside a backup, or null if the phrase doesn't open it. */
 export async function openBackupMasterKey(words: string[], info: BackupKeyInfo): Promise<AESEncryptionKey | null> {
   try {
     const key = await backupKey(words, info.kdf, hexToBytes(info.salt));
-    return await AESEncryptionKey.import(await open(hexToBytes(info.wrap), key, MASTER_KEY_CONTEXT));
+    const raw = await open(hexToBytes(info.wrap), key, MASTER_KEY_CONTEXT);
+    try {
+      return await AESEncryptionKey.import(raw);
+    } finally {
+      raw.fill(0);
+    }
   } catch {
     return null;
   }
@@ -76,9 +86,14 @@ export async function openBackupMasterKey(words: string[], info: BackupKeyInfo):
 
 /** True if two keys hold the same bytes (used to check a phrase belongs to the open vault). */
 export async function sameKey(a: AESEncryptionKey, b: AESEncryptionKey) {
-  const [x, y] = await Promise.all([a.bytes(), b.bytes()]);
-  if (x.length !== y.length) return false;
-  let diff = 0;
-  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
-  return diff === 0;
+  const [x, y] = (await Promise.all([a.bytes(), b.bytes()])) as [Uint8Array, Uint8Array];
+  try {
+    if (x.length !== y.length) return false;
+    let diff = 0;
+    for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
+    return diff === 0;
+  } finally {
+    x.fill(0);
+    y.fill(0);
+  }
 }
