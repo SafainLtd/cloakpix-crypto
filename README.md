@@ -16,7 +16,7 @@ same paths, and each commit here names the app commit it came from.
 | [`src/core/crypto/keys.ts`](src/core/crypto/keys.ts) | Passcode → keys (Argon2id, then the security chip, then HKDF), AES-256-GCM, master and per-file keys |
 | [`src/core/crypto/phrase.ts`](src/core/crypto/phrase.ts) | The nine-word recovery phrase |
 | [`src/core/crypto/backup.ts`](src/core/crypto/backup.ts) | The key that opens a backup file, from the recovery phrase alone |
-| [`src/core/crypto/sealedBox.ts`](src/core/crypto/sealedBox.ts) | X25519 + HKDF-SHA256 + AES-256-GCM sealed boxes for wrong-passcode photos |
+| [`src/core/crypto/sealedBox.ts`](src/core/crypto/sealedBox.ts) | X-Wing (ML-KEM-768 + X25519, post-quantum hybrid) + HKDF-SHA256 + AES-256-GCM sealed boxes for wrong-passcode photos |
 | [`src/core/vault/store.ts`](src/core/vault/store.ts) | What's on disk: wrapped keys, the encrypted index, files sealed in 1 MB chunks, emergency passcodes and wipes |
 | [`src/core/vault/backup.ts`](src/core/vault/backup.ts) | The backup file format, with a sealed manifest that catches any change |
 | [`modules/vault-native/ios/HardwareKey.swift`](modules/vault-native/ios/HardwareKey.swift) | The Secure Enclave key (iPhone) |
@@ -57,7 +57,7 @@ The same thing in plain English: [cloakpix.com/security](https://cloakpix.com/se
   be linked here.
 - **It builds inside the app only.** This is app source and an Expo native module, not a standalone
   library. It uses `expo-crypto` (the platform's AES-GCM), `@noble/hashes` (SHA-256, HKDF, and PBKDF2 for
-  vaults from the first test builds), `@noble/curves` (X25519 sealed boxes), `@scure/bip39` (the word list) and Apple CryptoKit / Android Keystore.
+  vaults from the first test builds), `@noble/post-quantum` and `@noble/curves` (X-Wing and X25519 sealed boxes), `@scure/bip39` (the word list) and Apple CryptoKit / Android Keystore.
 - **Known limits** are listed at the end of [`src/core/crypto/README.md`](src/core/crypto/README.md).
 
 ## Report a security problem

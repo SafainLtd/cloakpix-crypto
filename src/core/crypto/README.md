@@ -1,7 +1,7 @@
 # Encryption layer
 
 `keys.ts` (key derivation and AES-GCM), `phrase.ts` (recovery words), `backup.ts` (the backup key),
-`sealedBox.ts` (X25519 sealed boxes), `../vault/store.ts` (files on disk) and `../vault/backup.ts` (backup files).
+`sealedBox.ts` (X-Wing post-quantum sealed boxes), `../vault/store.ts` (files on disk) and `../vault/backup.ts` (backup files).
 Argon2id, the hardware key, backup exclusion, monotonic timers and atomic writes are native, in the local Expo module `modules/vault-native`.
 Screens never import these directly; they go through `src/features/vault/*`.
 
@@ -238,12 +238,30 @@ for consistency but never grants an unlocked session; the next entry requires au
 ## Sealing to a public key (`sealedBox.ts`)
 
 Used for the wrong-passcode photo, which the lock screen writes while no vault is open. A vault that turns it on
-makes an X25519 key pair: the private key goes in that vault's encrypted index, the public key in one device-wide
-Keychain/Keystore item. Each photo is sealed with a fresh X25519 key pair: shared = X25519(ephemeral, recipient),
-key = HKDF-SHA256(shared, salt = ephemeral public ‖ recipient public, info = "cloakpix:sealed-box:v1:" + context),
-then AES-256-GCM with the context as additional data. Stored: ephemeral public key ‖ nonce ‖ ciphertext ‖ tag. Only
-the vault holding the private key can open it; other vaults can't tell which vault that is. X25519 and HKDF come
-from `@noble/curves` and `@noble/hashes`.
+makes a key pair: the private key goes in that vault's encrypted index, the public key in one device-wide
+Keychain/Keystore item. Only the vault holding the private key can open a photo; other vaults can't tell which
+vault that is.
+
+**v2 (since 2026-12-03): X-Wing**, the hybrid of ML-KEM-768 (FIPS 203) and X25519
+([draft-connolly-cfrg-xwing-kem](https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/)). It stays secure
+unless both are broken, so a copy of the phone's storage taken today can't be opened later by a quantum computer
+that breaks X25519. Each photo: (ciphertext, shared) = X-Wing.Encaps(recipient public key, 64 fresh random bytes);
+key = HKDF-SHA256(shared, salt = ciphertext, info = "cloakpix:sealed-box:v2:" + context); then AES-256-GCM with the
+context as additional data. Stored: `CSB2` ‖ X-Wing ciphertext (1120 bytes) ‖ nonce ‖ ciphertext ‖ tag. The private
+key is `0x02` ‖ the 32-byte X-Wing seed; the public key (1216 bytes) is kept base64 in
+`cloakpix.intruderPhoto.key.v2`. X-Wing comes from `@noble/post-quantum` (`ml_kem768_x25519`), HKDF from
+`@noble/hashes`.
+
+**v1: X25519 alone**, for keys made before v2 (32-byte private key, public key hex in
+`cloakpix.intruderPhoto.key.v1`). Each photo is sealed with a fresh X25519 key pair: shared = X25519(ephemeral,
+recipient), key = HKDF-SHA256(shared, salt = ephemeral public ‖ recipient public, info = "cloakpix:sealed-box:v1:" +
+context), then AES-256-GCM. Stored: ephemeral public key ‖ nonce ‖ ciphertext ‖ tag.
+
+The private key's length and first byte say its version, and a box is only ever opened as its key's version.
+**Upgrade:** when a vault with a v1 key is next unlocked, it makes a v2 key and saves it next to the old one, moves
+the device-wide public key to v2 if it owns it, reseals each photo the old key opens to the new key (atomic writes),
+then drops the old key. Each step is safe to cut off: photos open with either key until the last step, and the
+next unlock carries on. Until its vault is unlocked, a phone keeps sealing new photos with the v1 key.
 
 ## KDF versions and migration
 
