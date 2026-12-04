@@ -148,8 +148,8 @@ export async function deriveFromPasscode(passcode: string, older: readonly KdfVe
 }
 
 /**
- * Recovery phrases stay on v2: their 99 bits can't be guessed anyway, and leaving the hardware key out
- * means the phrase still opens the vault if that key is ever lost. Everything written uses this.
+ * Recovery phrases stay on v2: their ~132 bits (99 bits on older 9-word vaults) can't be guessed anyway, and
+ * leaving the hardware key out means the phrase still opens the vault if that key is ever lost. Everything written uses this.
  */
 export const deriveFromRecoveryPhrase = async (words: string[]) => secretsFrom(await stretch(normalizePhrase(words), "recovery", 2), 2);
 

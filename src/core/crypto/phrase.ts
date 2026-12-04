@@ -1,10 +1,18 @@
 import { wordlist } from "@scure/bip39/wordlists/english.js";
 import { getRandomBytes } from "expo-crypto";
 
-/** Nine words from the 2,048-word BIP-39 English list: 99 bits of randomness. */
-export const RECOVERY_WORD_COUNT = 9;
+/** Twelve words from the 2,048-word BIP-39 English list: ~132 bits of randomness. */
+export const RECOVERY_WORD_COUNT = 12;
 
-/** Nine different random words (a repeated word reads like a mistake when people write it down). */
+/** Accepted phrase lengths: 12 words for new vaults, plus 9 words for vaults created earlier. */
+export const ACCEPTED_RECOVERY_WORD_COUNTS = [9, RECOVERY_WORD_COUNT] as const;
+
+/** True if `count` is a supported recovery phrase length (12 words, or legacy 9 words). */
+export function isValidPhraseLength(count: number) {
+  return (ACCEPTED_RECOVERY_WORD_COUNTS as readonly number[]).includes(count);
+}
+
+/** Twelve different random words (a repeated word reads like a mistake when people write it down). */
 export function generateRecoveryPhrase(): string[] {
   const words: string[] = [];
   while (words.length < RECOVERY_WORD_COUNT) {

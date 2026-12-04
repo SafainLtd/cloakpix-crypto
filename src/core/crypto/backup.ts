@@ -6,9 +6,10 @@ import { bytesToHex, hexToBytes, normalizePhrase, open, seal, utf8ToBytes } from
 
 /**
  * The key that opens a vault's backup file. It comes from the recovery phrase alone: Argon2id over the
- * nine words with a random salt kept in the backup, and no device secret or hardware key, so the backup
- * opens on any phone. The passcode never goes near it: a 6-digit passcode has a million values and
- * would be guessed offline in minutes, while the phrase's 99 bits can't be, even with Argon2id this light.
+ * twelve words (or nine on older vaults) with a random salt kept in the backup, and no device secret or
+ * hardware key, so the backup opens on any phone. The passcode never goes near it: a 6-digit passcode has a
+ * million values and would be guessed offline in minutes, while the phrase's ~132 bits (99 bits on older
+ * vaults) can't be, even with Argon2id this light.
  *
  * Anyone with the backup file AND the phrase can open it without the phone. That's the trade-off the
  * Backup screen states.

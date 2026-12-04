@@ -14,7 +14,7 @@ same paths, and each commit here names the app commit it came from.
 | --- | --- |
 | [`src/core/crypto/README.md`](src/core/crypto/README.md) | **Start here.** How the keys fit together, the KDF versions, and the known limits |
 | [`src/core/crypto/keys.ts`](src/core/crypto/keys.ts) | Passcode → keys (Argon2id, then the security chip, then HKDF), AES-256-GCM, master and per-file keys |
-| [`src/core/crypto/phrase.ts`](src/core/crypto/phrase.ts) | The nine-word recovery phrase |
+| [`src/core/crypto/phrase.ts`](src/core/crypto/phrase.ts) | The twelve-word recovery phrase (nine-word phrases from older vaults still open) |
 | [`src/core/crypto/backup.ts`](src/core/crypto/backup.ts) | The key that opens a backup file, from the recovery phrase alone |
 | [`src/core/crypto/sealedBox.ts`](src/core/crypto/sealedBox.ts) | X-Wing (ML-KEM-768 + X25519, post-quantum hybrid) + HKDF-SHA256 + AES-256-GCM sealed boxes for wrong-passcode photos |
 | [`src/core/vault/store.ts`](src/core/vault/store.ts) | What's on disk: wrapped keys, the encrypted index, files sealed in 1 MB chunks, emergency passcodes and wipes |
@@ -43,7 +43,7 @@ same paths, and each commit here names the app commit it came from.
   by someone with a full copy of its storage and the device secret.
 - There's no list of vaults. A vault is found only by deriving its folder name from a passcode, which is
   what keeps a decoy vault deniable inside the app.
-- A **recovery phrase** of nine BIP-39 words (about 99 bits) unwraps a second copy of the master key.
+- A **recovery phrase** of twelve BIP-39 words (about 132 bits; nine words on older vaults) unwraps a second copy of the master key.
 - **Backups are optional, one file per vault.** A backup opens on any phone with the recovery phrase alone
   (Argon2id over the phrase with a random salt, no device secret or chip), never with the passcode. Its
   files stay exactly as they were sealed on the phone, and a manifest sealed with the master key catches a

@@ -230,7 +230,7 @@ export async function legacyRecoveryPointersRemain() {
 /**
  * Points recovery files at a vault's new folder: when the passcode changes, and when a vault moves to the
  * current derivation after a passcode unlock. A v1 recovery file keeps its v1 wrap (the phrase isn't known
- * then; its 99 bits don't need a slow hash) until the phrase is next used.
+ * then; its high entropy doesn't need a slow hash) until the phrase is next used.
  */
 export async function retargetRecoveryPointers(from: string, to: string) {
   for (const { file, data } of await readJsonFiles<RecoveryFile>(recoveryFiles())) {

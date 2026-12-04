@@ -47,13 +47,13 @@ published, so keep this README to how the encryption works: business notes go in
    key seals the thumbnail and the item's contents in 1 MB chunks. Each chunk is bound to its item,
    position and "last chunk" flag as additional data, so chunks can't be swapped, reordered or cut off.
    Files written before per-item keys (`CPX1`, sealed with the master key) are still read.
-5. **Recovery phrase.** Nine words from the BIP-39 English list (99 bits), run through Argon2id with the
-   device secret (`cloakpix:recovery:v2`, no hardware key), unwrap the master key. 99 bits can't be
-   guessed anyway, and leaving the chip out means the phrase still opens the vault if the hardware key is
-   ever lost. Recovering moves the vault to the new passcode's locator. New vaults also save the words
-   inside `index.enc`, sealed with the master key and the `recovery-phrase` context. Settings requires
-   passcode re-entry to show them again; displayed words are cleared on lock and screen exit. Older
-   vaults without this field still need their written copy.
+5. **Recovery phrase.** Twelve words from the BIP-39 English list (~132 bits; vaults created earlier use
+   nine words, ~99 bits, and still open), run through Argon2id with the device secret
+   (`cloakpix:recovery:v2`, no hardware key), unwrap the master key. Leaving the chip out means the phrase
+   still opens the vault if the hardware key is ever lost. Recovering moves the vault to the new passcode's
+   locator. New vaults also save the words inside `index.enc`, sealed with the master key and the
+   `recovery-phrase` context. Settings requires passcode re-entry to show them again; displayed words are
+   cleared on lock and screen exit. Older vaults without this field still need their written copy.
 6. **Changing the passcode** (`changePasscode` in `features/vault/session.ts`): the current passcode is
    checked (wrong tries count toward the lockout). Then the vault's recovery file is pointed at the new
    locator (its wrap and `kdf` are left as they are), the folder is renamed to it, and the master key is
@@ -88,9 +88,10 @@ Off until the person turns it on. Code: `backup.ts` (key), `../vault/backup.ts` 
 
 - **Phrase only, never the passcode.** A 6-digit passcode has a million values; anything it opened offline would
   be cracked in minutes. So the passcode path (chip, device secret) stays phone-only, and the backup key is
-  Argon2id over the nine words (128 MiB, 4 passes, 4 lanes, 32 bytes), salted with 16 random bytes kept in the
-  backup + `cloakpix:backup:v1`, with **no device secret and no hardware key**. 99 bits can't be guessed even
-  offline. That key wraps the master key (AES-256-GCM, context `backup-master-key`).
+  Argon2id over the twelve words (or nine on older vaults) (128 MiB, 4 passes, 4 lanes, 32 bytes), salted with
+  16 random bytes kept in the backup + `cloakpix:backup:v1`, with **no device secret and no hardware key**.
+  ~132 bits (99 bits on older vaults) can't be guessed even offline. That key wraps the master key
+  (AES-256-GCM, context `backup-master-key`).
 - **Trade-off, stated in the app:** anyone with the backup file *and* the recovery phrase can open it without
   the phone.
 - **Turning it on** asks for the phrase. It's checked by unwrapping this vault's recovery file (`recovery/…json`,
@@ -282,7 +283,7 @@ on disk still records it (`vaultKdfsOnDisk()`):
   renamed to the current locator, and its recovery file is pointed at the new folder. So the older
   locator, which can be tested without the chip (v2) or cheaply (v1), doesn't stay on disk. A v1
   recovery file keeps its v1 wrap and locator until the phrase is next used (the phrase isn't known at
-  unlock; its 99 bits don't need a slow hash).
+  unlock; its high entropy doesn't need a slow hash).
 - **Recovery phrase** matching a v1 recovery file: the new passcode's key and a fresh v2 recovery file
   are written, and the v1 recovery file is deleted.
 - **Face ID / fingerprint** can't migrate (no passcode). For a vault on an older derivation it asks for

@@ -59,11 +59,14 @@ export function sealingPublicKey(privateKey: Uint8Array) {
 }
 
 async function boxKey(shared: Uint8Array, salt: Uint8Array, info: string, context: string) {
-  const bytes = hkdf(sha256, shared, salt, utf8ToBytes(info + context), 32);
-  shared.fill(0);
-  const key = await AESEncryptionKey.import(bytes);
-  bytes.fill(0);
-  return key;
+  let bytes: Uint8Array | undefined;
+  try {
+    bytes = hkdf(sha256, shared, salt, utf8ToBytes(info + context), 32);
+    return await AESEncryptionKey.import(bytes);
+  } finally {
+    shared.fill(0);
+    bytes?.fill(0);
+  }
 }
 
 export async function sealToPublicKey(recipientPublic: Uint8Array, plaintext: Uint8Array, context: string) {
