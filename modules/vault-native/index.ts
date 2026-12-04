@@ -9,6 +9,7 @@ type VaultNativeModule = {
   writeFileAtomic(uri: string, data: Uint8Array): Promise<void>;
   excludeFromBackup(uri: string): boolean;
   isExcludedFromBackup(uri: string): boolean;
+  protectFileComplete?(uri: string): boolean;
   imageHasLocation(uri: string): Promise<boolean>;
   videoHasLocation(uri: string): Promise<boolean>;
   removeImageLocation(uri: string): Promise<boolean>;
@@ -75,6 +76,15 @@ export function excludeFromBackup(uri: string): boolean {
 
 export function isExcludedFromBackup(uri: string): boolean {
   return VaultNative?.isExcludedFromBackup(uri) ?? false;
+}
+
+/** iOS: applies NSFileProtectionComplete so decrypted temp files are unreadable whenever the phone is locked. */
+export function protectFileComplete(uri: string): boolean {
+  try {
+    return VaultNative?.protectFileComplete?.(uri) ?? false;
+  } catch {
+    return false;
+  }
 }
 
 /**

@@ -2,13 +2,15 @@ import { getRandomBytes, type AESEncryptionKey } from "expo-crypto";
 import { Directory, File, FileMode, Paths } from "expo-file-system";
 
 import { bytesToHex, open, randomId, seal, unwrapItemKey, utf8ToBytes, type ItemKey, type KdfVersion } from "@/core/crypto/keys";
-import { excludeFromBackup, writeFileAtomic } from "../../../modules/vault-native";
+import { excludeFromBackup, protectFileComplete, writeFileAtomic } from "../../../modules/vault-native";
 
 /**
  * On-disk layout, inside the app's private Documents folder:
  *
  *   vaults/<locator>/key.json    the master key, wrapped by the passcode-derived key
- *   vaults/<locator>/index.enc   the encrypted list of items and folders
+ *   vaults/<locator>/index.enc   the encrypted list of items and folders (synced vault state)
+ *   vaults/<locator>/local.enc   optional: device-local state (backup folder ref, intruder keys, kept originals)
+ *   vaults/<locator>/search.enc  optional: on-device photo search index (labels and OCR text, by item id)
  *   vaults/<locator>/b/<id>      each item's contents: its own key (wrapped), then 1 MB encrypted chunks
  *   vaults/<locator>/t/<id>      each item's thumbnail: the same wrapped key, then the encrypted image
  *   vaults/<locator>/backup.enc  optional: this vault's backup settings (core/vault/backup.ts)
@@ -25,6 +27,10 @@ import { excludeFromBackup, writeFileAtomic } from "../../../modules/vault-nativ
  * Decrypted copies (for full-screen viewing and video playback) go to the cache folder and are
  * deleted when the vault locks.
  */
+
+export const LOCAL_STATE_FILE = "local.enc";
+export const SEARCH_INDEX_FILE = "search.enc";
+export const SYNC_STATE_FILE = "sync.enc";
 
 const vaultsRoot = () => new Directory(Paths.document, "vaults");
 const recoveryRoot = () => new Directory(Paths.document, "recovery");
@@ -100,11 +106,16 @@ export function excludeVaultsFromBackup() {
 
 /**
  * For backups (core/vault/backup.ts): a vault's folder, the vaults root (created if needed and kept out of
- * OS backups) and the folder for temporary copies (deleted on lock and on launch).
+ * OS backups) and the folder for temporary copies (deleted on lock and on launch, and marked
+ * NSFileProtectionComplete on iOS so crash leftovers are unreadable while the phone is locked).
  */
 export const vaultFolder = (locator: string) => vaultDir(locator);
 export const vaultsFolder = () => ensureRoot(vaultsRoot());
-export const tempFolder = () => ensure(tempRoot());
+export const tempFolder = () => {
+  const dir = ensure(tempRoot());
+  protectFileComplete?.(dir.uri);
+  return dir;
+};
 
 type KeyFile = { v: 1; kdf?: KdfVersion; wrap: string };
 type RecoveryFile = { v: 1; kdf?: KdfVersion; vault: string; wrap: string };
@@ -269,9 +280,77 @@ export async function writeIndex<I, F>(locator: string, key: AESEncryptionKey, i
 
 export async function readIndex<I, F>(locator: string, key: AESEncryptionKey): Promise<StoredIndex<I, F>> {
   const file = new File(vaultDir(locator), "index.enc");
-  if (!file.exists) return { v: 1, items: [], folders: [] };
+  // Every published vault (and duress folder) writes index.enc before key.json; a missing index is tamper/damage, never an empty vault.
+  if (!file.exists) throw new Error("Missing vault index");
   const bytes = await open(await file.bytes(), key, "index");
   return JSON.parse(asciiText(bytes)) as StoredIndex<I, F>;
+}
+
+/** Device-local vault state (backup folder ref, intruder keys, kept originals). Sealed with the master key; never backed up or synced. */
+export async function writeLocalState(locator: string, key: AESEncryptionKey, state: unknown) {
+  const bytes = jsonBytes(state);
+  const file = new File(ensureVaultDir(locator), LOCAL_STATE_FILE);
+  await writeBytesAtomic(file, await seal(bytes, key, "local-state"));
+}
+
+export async function readLocalState<T>(locator: string, key: AESEncryptionKey): Promise<T | null> {
+  const file = new File(vaultDir(locator), LOCAL_STATE_FILE);
+  if (!file.exists) return null;
+  const bytes = await open(await file.bytes(), key, "local-state");
+  return JSON.parse(asciiText(bytes)) as T;
+}
+
+/** On-device photo search index (labels and OCR text, keyed by item id). Kept out of `index.enc` so OCR never rewrites the main index. */
+export async function writeSearchIndex(locator: string, key: AESEncryptionKey, data: unknown | null) {
+  const file = new File(ensureVaultDir(locator), SEARCH_INDEX_FILE);
+  if (data === null) {
+    if (file.exists) file.delete();
+    return;
+  }
+  await writeBytesAtomic(file, await seal(jsonBytes(data), key, "search-index"));
+}
+
+export async function readSearchIndex<T>(locator: string, key: AESEncryptionKey): Promise<T | null> {
+  const file = new File(vaultDir(locator), SEARCH_INDEX_FILE);
+  if (!file.exists) return null;
+  const bytes = await open(await file.bytes(), key, "search-index");
+  return JSON.parse(asciiText(bytes)) as T;
+}
+
+/** Device-local sync replica state (HLC, cursors, pending ops). Sealed with master key; excluded from backups. */
+export async function writeSyncState(locator: string, key: AESEncryptionKey, state: unknown | null) {
+  const file = new File(ensureVaultDir(locator), SYNC_STATE_FILE);
+  if (state === null) {
+    if (file.exists) file.delete();
+    return;
+  }
+  await writeBytesAtomic(file, await seal(jsonBytes(state), key, "sync-state"));
+}
+
+export async function readSyncState<T>(locator: string, key: AESEncryptionKey): Promise<T | null> {
+  const file = new File(vaultDir(locator), SYNC_STATE_FILE);
+  if (!file.exists) return null;
+  const bytes = await open(await file.bytes(), key, "sync-state");
+  return JSON.parse(asciiText(bytes)) as T;
+}
+
+/** Returns the File handle for a vault item's encrypted content (`b/<id>`) or thumbnail (`t/<id>`). */
+export function vaultBlobFile(locator: string, kind: "b" | "t", id: string): File {
+  return new File(vaultDir(locator), kind, id);
+}
+
+/** Ensures `vaults/<locator>/<kind>` exists and atomically moves a downloaded staging file into place as `<id>`. */
+export function installDownloadedBlob(locator: string, kind: "b" | "t", id: string, staged: File): void {
+  const dir = ensure(new Directory(ensureVaultDir(locator), kind));
+  const target = new File(dir, id);
+  if (target.exists) target.delete();
+  staged.move(target);
+}
+
+/** Encodes JSON as UTF-8 bytes directly when TextEncoder is present, skipping the ASCII-escape regex scan. */
+function jsonBytes(value: unknown): Uint8Array {
+  if (typeof TextEncoder !== "undefined") return new TextEncoder().encode(JSON.stringify(value));
+  return asciiBytes(asciiJson(value));
 }
 
 /** JSON with every non-ASCII character escaped, so it round-trips through bytes without a UTF-8 codec. */
@@ -318,26 +397,41 @@ function readU32(b: Uint8Array) {
 export async function encryptFileInto(locator: string, itemKey: ItemKey, id: string, sourceUri: string): Promise<number> {
   const source = new File(sourceUri);
   const size = source.size;
-  const target = new File(ensure(new Directory(ensureVaultDir(locator), "b")), id);
-  target.create({ overwrite: true });
+  const blobsDir = ensure(new Directory(ensureVaultDir(locator), "b"));
+  // Write to a sibling temp file first so an interrupted import or crash never leaves a truncated blob at `b/<id>`.
+  const temp = new File(blobsDir, `.tmp-${id}-${randomId()}`);
+  temp.create({ overwrite: true });
   const input = source.open(FileMode.ReadOnly);
-  const output = target.open(FileMode.WriteOnly);
+  const output = temp.open(FileMode.WriteOnly);
+  let outputClosed = false;
   try {
-    output.writeBytesSync(new Uint8Array(MAGIC));
-    output.writeBytesSync(u32(itemKey.wrapped.length));
-    output.writeBytesSync(itemKey.wrapped);
+    await output.writeBytes(new Uint8Array(MAGIC));
+    await output.writeBytes(u32(itemKey.wrapped.length));
+    await output.writeBytes(itemKey.wrapped);
     let index = 0;
     do {
       const chunk = await input.readBytes(CHUNK_SIZE);
       const last = (input.offset ?? size) >= size;
       const sealed = await seal(chunk, itemKey.key, `${id}:${index}:${last ? 1 : 0}`);
-      output.writeBytesSync(u32(sealed.length));
-      output.writeBytesSync(sealed);
+      await output.writeBytes(u32(sealed.length));
+      await output.writeBytes(sealed);
       index++;
     } while ((input.offset ?? size) < size);
+    output.close();
+    outputClosed = true;
+    const existing = new File(blobsDir, id);
+    if (existing.exists) existing.delete();
+    temp.rename(id);
+  } catch (error) {
+    if (!outputClosed) output.close();
+    try {
+      if (temp.exists) temp.delete();
+    } catch {
+      // Already deleted or never created.
+    }
+    throw error;
   } finally {
     input.close();
-    output.close();
   }
   return size;
 }
@@ -349,17 +443,24 @@ export async function encryptFileInto(locator: string, itemKey: ItemKey, id: str
 export async function decryptToTemp(locator: string, master: AESEncryptionKey, id: string, extension: string, fileName?: string): Promise<string> {
   const source = new File(vaultDir(locator), "b", id);
   const size = source.size;
-  const target = fileName
-    ? new File(ensure(new Directory(tempRoot(), randomId())), fileName)
-    : new File(ensure(tempRoot()), `${randomId()}.${extension || "bin"}`);
+  const root = tempFolder();
+  let target: File;
+  if (fileName) {
+    const sub = ensure(new Directory(root, randomId()));
+    protectFileComplete?.(sub.uri);
+    target = new File(sub, fileName);
+  } else {
+    target = new File(root, `${randomId()}.${extension || "bin"}`);
+  }
   target.create({ overwrite: true });
+  protectFileComplete?.(target.uri);
   const input = source.open(FileMode.ReadOnly);
   const output = target.open(FileMode.WriteOnly);
   try {
-    const magic = input.readBytesSync(4);
+    const magic = await input.readBytes(4);
     let key: AESEncryptionKey;
     if (magic.length === 4 && startsWith(magic, MAGIC)) {
-      const wrappedLenBytes = input.readBytesSync(4);
+      const wrappedLenBytes = await input.readBytes(4);
       if (wrappedLenBytes.length !== 4) throw new Error("Truncated Cloakpix file");
       const wrappedLen = readU32(wrappedLenBytes);
       if (wrappedLen < 28 || wrappedLen > 256) throw new Error("Damaged Cloakpix file");
@@ -373,14 +474,14 @@ export async function decryptToTemp(locator: string, master: AESEncryptionKey, i
     }
     let index = 0;
     while ((input.offset ?? size) < size) {
-      const lenBytes = input.readBytesSync(4);
+      const lenBytes = await input.readBytes(4);
       if (lenBytes.length !== 4) throw new Error("Truncated Cloakpix file");
       const length = readU32(lenBytes);
       if (length < 28 || length > CHUNK_SIZE + 28) throw new Error("Damaged Cloakpix file");
       const sealed = await input.readBytes(length);
       if (sealed.length !== length) throw new Error("Truncated Cloakpix file");
       const last = (input.offset ?? size) >= size;
-      output.writeBytesSync(await open(sealed, key, `${id}:${index}:${last ? 1 : 0}`));
+      await output.writeBytes(await open(sealed, key, `${id}:${index}:${last ? 1 : 0}`));
       index++;
     }
     if (index === 0) throw new Error("Truncated Cloakpix file");
@@ -395,11 +496,11 @@ export async function decryptToTemp(locator: string, master: AESEncryptionKey, i
   return target.uri;
 }
 
-/** Writes the thumbnail sealed with the item's own key, with that key (wrapped) in front. */
+/** Writes the thumbnail sealed with the item's own key, with that key (wrapped) in front, atomically. */
 export async function writeThumbnail(locator: string, itemKey: ItemKey, id: string, jpeg: Uint8Array) {
   const file = new File(ensure(new Directory(ensureVaultDir(locator), "t")), id);
   const sealed = await seal(jpeg, itemKey.key, `thumb:${id}`);
-  await file.write(concat(new Uint8Array(THUMB_MAGIC), u32(itemKey.wrapped.length), itemKey.wrapped, sealed));
+  await writeBytesAtomic(file, concat(new Uint8Array(THUMB_MAGIC), u32(itemKey.wrapped.length), itemKey.wrapped, sealed));
 }
 
 export async function readThumbnail(locator: string, master: AESEncryptionKey, id: string): Promise<Uint8Array | null> {
@@ -428,13 +529,16 @@ export function deleteItemFiles(locator: string, id: string) {
 // --- emergency passcodes and wipes ---------------------------------------------------------------
 
 /**
- * An emergency (duress) passcode's folder: key.json wraps the master key of the vault it opens, and
- * index.enc is an empty index plus `duress.vault` (that vault's folder when it was set), sealed with a key
- * derived from that master key (duressRecordKey), not the master key itself. On disk it's a vault folder
- * like any other. Written index first, so a folder cut off before its key.json is never opened as a vault.
+ * An emergency (duress) passcode's folder: key.json wraps the master key of the vault it opens (with the
+ * "duress-master-key" label), and index.enc holds `duress.vault` plus random padding matching a new real
+ * vault's index size (with its sealed 12-word recovery phrase), sealed with `duressRecordKey(master)`.
+ * Written index first, so a folder cut off before its key.json is never opened as a vault.
  */
 export async function writeDuressRecord(locator: string, recordKey: AESEncryptionKey, vault: string) {
-  await writeIndex(locator, recordKey, { v: 1, items: [], folders: [], duress: { vault } } as StoredIndex<never, never>);
+  // 90..126 random bytes (180..252 hex chars) → sealed index.enc is ~302..374 bytes, matching a fresh empty vault.
+  const padBytes = 90 + (getRandomBytes(1)[0] % 37);
+  const pad = bytesToHex(getRandomBytes(padBytes));
+  await writeIndex(locator, recordKey, { v: 1, items: [], folders: [], duress: { vault }, pad } as StoredIndex<never, never>);
 }
 
 /** The vault folder an emergency passcode's record names, or null if this folder isn't one sealed with `recordKey`. */

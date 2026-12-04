@@ -69,7 +69,9 @@ published, so keep this README to how the encryption works: business notes go in
 8. **Lockout** (failed attempts and the wait) is kept in secure storage, so restarting the app doesn't reset it.
    "Erase after 10 wrong passcodes" and emergency passcodes build on it: see the section below.
 9. **Decrypted copies** (full-size viewing, video playback and export) live in `Caches/open/` and are
-   deleted on lock, when the viewer or share sheet closes, and on launch. An exported copy keeps the
+   deleted on lock, when the viewer or share sheet closes, and on launch. On iOS, `Caches/open/`, its
+   subfolders and every decrypted file carry `NSFileProtectionComplete` (`protectFileComplete` in
+   `modules/vault-native`), so a copy left by a crash is unreadable while the phone is locked. An exported copy keeps the
    item's name, in a folder of its own. Before it's shared, its location is removed in place (unless
    Remove location when sharing is off); the iOS ImageIO fallback writes its temporary file next to the
    copy, in the same folder, so it's deleted with it. The vault's encrypted copy keeps its location.
@@ -140,14 +142,20 @@ Set from inside a vault (Settings → Passcode & unlock → Emergency passcode).
 that vault and destroys every other vault on the phone.
 
 - **Stored like a vault.** The passcode is derived like any other (KDF v3), giving a locator and a wrap key.
-  `vaults/<its locator>/key.json` wraps the master key of the vault it opens. `index.enc` holds an empty index
-  plus `duress.vault` (that vault's folder when it was set), sealed with `duressRecordKey(master)` (HKDF of the
-  master key, `cloakpix:vault-subkey:v1` / `duress-record`), not with the master key. A decoy recovery file
-  (random name, random 60-byte wrap, `vault` = the folder) is written next to it, because every real vault
-  has a recovery file and a folder that none names would stand out.
-- **Found the same way as any passcode.** `unlock` derives the locator and unwraps key.json as usual. Opening
-  the index with the master key fails (it's sealed with the derived key), so it tries the record: if that
-  opens, the passcode is an emergency one. There's no list, flag or setting that says one exists.
+  `vaults/<its locator>/key.json` wraps the master key of the vault it opens with its own AES-GCM additional
+  data label (`duress-master-key`, instead of `master-key`), so `key.json` itself cryptographically identifies
+  the folder as an emergency passcode without any plaintext flag. `index.enc` holds an empty index plus
+  `duress.vault` (that vault's folder when it was set) and random padding sized to match a new real vault's
+  index (~302–374 bytes sealed), sealed with `duressRecordKey(master)` (HKDF of the master key,
+  `cloakpix:vault-subkey:v1` / `duress-record`), not with the master key. A decoy recovery file (random name,
+  random 60-byte wrap, `vault` = the folder) is written next to it, because every real vault has a recovery
+  file and a folder that none names would stand out.
+- **Found the same way as any passcode.** `unlock` derives the locator and unwraps `key.json`: normal vaults
+  unwrap with `master-key`, emergency passcodes with `duress-master-key`. Because the label lives inside
+  `key.json`'s authenticated encryption — and `readIndex` throws if `index.enc` is missing — deleting or
+  swapping `index.enc` cannot turn an emergency passcode into an empty vault or skip the wipe. Legacy emergency
+  passcodes written before `duress-master-key` still work via the `duressRecordKey` fallback and are upgraded
+  in place on use. There's no list, flag or setting that says one exists.
 - **What happens.** The vault it opens is found by its master key (`findVaultByMasterKey`, the saved folder
   first), so it still works after that vault's passcode changes or it's recovered with its phrase. Then
   `wipeVaults` keeps that vault and the emergency passcode's folder, and destroys the rest (below). The vault
@@ -309,8 +317,11 @@ on disk still records it (`vaultKdfsOnDisk()`):
 - **Streaming playback.** Videos are decrypted to a temporary file before playing. Streaming decryption
   needs a custom AVPlayer resource loader / ExoPlayer data source.
 - **Automatic backups and sync.** Automatic backups write to a folder the person chose (such as iCloud Drive,
-  Files, or Google Drive) when the vault is opened on a daily or weekly schedule. Background backups while
-  locked and two-way sync between phones are not built.
+  Files, or Google Drive) when the vault is opened on a daily or weekly schedule. Multi-device sync
+  (`sync.ts`, `../vault/sync.ts`) pairs devices in person with an X-Wing sealed offer (`cloakpix:pair:v1`) and
+  exchanges per-device hash-chained AES-256-GCM op batches (`CPXO` v1, sealed with `syncOpKey(master)` and AAD
+  bound to `vaultId`, `deviceId` and `seq`) plus sharded encrypted blobs in the chosen cloud folder while
+  unlocked. Background backups and sync while locked are not built.
 - **Manual backups record the date when the share sheet closes**, even if the person cancelled it there (the
   share sheet doesn't say). Automatic backups write directly to the chosen folder and only record success
   after the file is written.

@@ -35,7 +35,7 @@ const SETTINGS_CONTEXT = "backup-settings";
 
 /** The vault's backup settings, inside its folder and sealed with its master key. Never copied into a backup. */
 const SETTINGS_FILE = "backup.enc";
-const NOT_COPIED = new Set(["key.json", SETTINGS_FILE]);
+const NOT_COPIED = new Set(["key.json", SETTINGS_FILE, "local.enc", "sync.enc"]);
 // One to four path segments of plain characters, none starting with a dot (so never "." or "..").
 const SAFE_PATH = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}(\/[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}){0,3}$/;
 
@@ -80,12 +80,14 @@ const readU16 = (b: Uint8Array) => b[0] | (b[1] << 8);
 const readU32 = (b: Uint8Array) => (b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24)) >>> 0;
 
 function ascii(text: string) {
+  if (typeof TextEncoder !== "undefined") return new TextEncoder().encode(text);
   const bytes = new Uint8Array(text.length);
   for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i) & 0x7f;
   return bytes;
 }
 
 function fromAscii(bytes: Uint8Array) {
+  if (typeof TextDecoder !== "undefined") return new TextDecoder().decode(bytes);
   let text = "";
   for (let i = 0; i < bytes.length; i += 8192) text += String.fromCharCode(...bytes.subarray(i, i + 8192));
   return text;
@@ -111,8 +113,8 @@ async function readExact(handle: FileHandle, length: number): Promise<Uint8Array
   return out;
 }
 
-/** Hashes a file chunk by chunk, the same way when writing and reading a backup. */
-class ChunkHasher {
+/** Hashes a file chunk by chunk, the same way when writing and reading a backup (and verifying synced blobs). */
+export class ChunkHasher {
   private digests: Uint8Array[] = [];
   async add(chunk: Uint8Array) {
     this.digests.push(new Uint8Array(await digest(CryptoDigestAlgorithm.SHA256, chunk as Uint8Array<ArrayBuffer>)));

@@ -203,19 +203,21 @@ export async function open(combined: Uint8Array, key: AESEncryptionKey, context:
   return (await aesDecryptAsync(sealed, key, { additionalData: utf8ToBytes(context), output: "bytes" })) as Uint8Array;
 }
 
-export async function wrapMasterKey(master: AESEncryptionKey, wrapKey: AESEncryptionKey): Promise<string> {
+export const DURESS_MASTER_KEY_CONTEXT = "duress-master-key";
+
+export async function wrapMasterKey(master: AESEncryptionKey, wrapKey: AESEncryptionKey, context = "master-key"): Promise<string> {
   const raw = (await master.bytes()) as Uint8Array;
   try {
-    return bytesToHex(await seal(raw, wrapKey, "master-key"));
+    return bytesToHex(await seal(raw, wrapKey, context));
   } finally {
     raw.fill(0);
   }
 }
 
-/** Returns null when the wrapping key is wrong (wrong passcode or phrase). */
-export async function unwrapMasterKey(wrapped: string, wrapKey: AESEncryptionKey): Promise<AESEncryptionKey | null> {
+/** Returns null when the wrapping key is wrong (wrong passcode, phrase, or key purpose). */
+export async function unwrapMasterKey(wrapped: string, wrapKey: AESEncryptionKey, context = "master-key"): Promise<AESEncryptionKey | null> {
   try {
-    const raw = await open(hexToBytes(wrapped), wrapKey, "master-key");
+    const raw = await open(hexToBytes(wrapped), wrapKey, context);
     try {
       return await AESEncryptionKey.import(raw);
     } finally {
@@ -224,6 +226,16 @@ export async function unwrapMasterKey(wrapped: string, wrapKey: AESEncryptionKey
   } catch {
     return null;
   }
+}
+
+/** Wraps a vault's master key for an emergency (duress) passcode, bound in GCM AAD to "duress-master-key". */
+export async function wrapDuressMasterKey(master: AESEncryptionKey, wrapKey: AESEncryptionKey): Promise<string> {
+  return wrapMasterKey(master, wrapKey, DURESS_MASTER_KEY_CONTEXT);
+}
+
+/** Unwraps an emergency passcode's key.json, or null if not wrapped with "duress-master-key" / wrong passcode. */
+export async function unwrapDuressMasterKey(wrapped: string, wrapKey: AESEncryptionKey): Promise<AESEncryptionKey | null> {
+  return unwrapMasterKey(wrapped, wrapKey, DURESS_MASTER_KEY_CONTEXT);
 }
 
 /** HKDF-SHA256 of a vault's master key for one purpose. Only someone holding that master key can work it out. */
@@ -253,6 +265,25 @@ export async function duressRecordKey(master: AESEncryptionKey) {
  */
 export async function biometricTag(master: AESEncryptionKey) {
   return bytesToHex(await fromMasterKey(master, "face-id-tag", 16));
+}
+
+/**
+ * Opaque identifier for a vault in a shared sync destination (128 bits, hex). Derived from the master key
+ * so synced devices land on the same remote folder without exposing local locators or passcodes.
+ */
+export async function syncVaultId(master: AESEncryptionKey) {
+  return bytesToHex(await fromMasterKey(master, "sync-vault-id", 16));
+}
+
+/**
+ * Dedicated AES-256-GCM key for sealing per-device sync op-log envelopes, domain-separated from `index.enc`
+ * and item keys.
+ */
+export async function syncOpKey(master: AESEncryptionKey) {
+  const bytes = await fromMasterKey(master, "sync-op-key", 32);
+  const key = await AESEncryptionKey.import(bytes);
+  bytes.fill(0);
+  return key;
 }
 
 export async function exportKeyHex(key: AESEncryptionKey) {

@@ -87,6 +87,8 @@ class VaultNativeModule : Module() {
 
     Function("isExcludedFromBackup") { _: String -> true }
 
+    Function("protectFileComplete") { _: String -> true }
+
     // Location in files leaving the vault (LocationCheck.kt). The removal is in JS.
     AsyncFunction("imageHasLocation") { uri: String -> LocationCheck.imageHasLocation(fileOf(uri)) }
 

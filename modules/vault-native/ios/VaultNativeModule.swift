@@ -111,6 +111,12 @@ public class VaultNativeModule: Module {
       return try url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup ?? false
     }
 
+    Function("protectFileComplete") { (uri: String) throws -> Bool in
+      let url = try fileURL(uri)
+      try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: url.path)
+      return true
+    }
+
     AsyncFunction("imageHasLocation") { (uri: String) throws -> Bool in
       try LocationRemover.imageHasLocation(at: try fileURL(uri))
     }
