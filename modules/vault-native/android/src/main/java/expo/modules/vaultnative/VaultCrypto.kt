@@ -423,6 +423,8 @@ internal object VaultCrypto {
 
     val bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
       ?: throw CodedException("ERR_DECODE", "Failed to decode thumbnail image", null)
+    // Starts the bitmap's upload to the GPU now, on the render thread, rather than in the first frame that draws it.
+    bitmap.prepareToDraw()
     return VaultImageRef(bitmap, appContext)
   }
 

@@ -430,7 +430,9 @@ internal enum VaultCrypto {
     guard let image = UIImage(data: jpegData) else {
       throw VaultCryptoException("Failed to decode thumbnail image")
     }
-    return VaultImageRef(image)
+    // UIImage(data:) only reads the JPEG's header: the pixels are decoded when the image is first drawn, on the
+    // main thread, while the grid scrolls. Decode them here, on this background queue, instead.
+    return VaultImageRef(image.preparingForDisplay() ?? image)
   }
 
   static func listFileNames(at dirURL: URL) -> [String] {
