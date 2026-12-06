@@ -303,10 +303,41 @@ export async function findVaultByMasterKey(key: AESEncryptionKey, likely?: strin
 
 // --- index -------------------------------------------------------------------------------
 
+/**
+ * Writes the index. Each item's JSON is kept, keyed by the item object, so a save after a small change (a
+ * favourite, a move, a note's text) only turns the changed items into JSON: in a vault of 10,000 items that
+ * was most of each save's JavaScript time. So callers must replace an item to change it, never edit it in place.
+ */
 export async function writeIndex<I, F>(locator: string, key: AESEncryptionKey, index: StoredIndex<I, F>) {
-  const bytes = asciiBytes(asciiJson(index));
+  const bytes = asciiBytes(indexJson(index));
   const file = new File(ensureVaultDir(locator), "index.enc");
   await writeBytesAtomic(file, await seal(bytes, key, "index"));
+}
+
+const itemJson = new WeakMap<object, string>();
+
+/** The same text as `asciiJson(index)`, with each item's JSON reused from earlier saves. */
+function indexJson<I, F>(index: StoredIndex<I, F>): string {
+  const fields: string[] = [];
+  for (const [name, value] of Object.entries(index)) {
+    if (value === undefined) continue; // as JSON.stringify leaves it out
+    fields.push(`${asciiJson(name)}:${name === "items" ? itemsJson(value as unknown[]) : asciiJson(value)}`);
+  }
+  return `{${fields.join(",")}}`;
+}
+
+function itemsJson(items: unknown[]) {
+  const parts: string[] = [];
+  for (const item of items) {
+    if (typeof item !== "object" || item === null) return asciiJson(items);
+    let json = itemJson.get(item);
+    if (json === undefined) {
+      json = asciiJson(item);
+      itemJson.set(item, json);
+    }
+    parts.push(json);
+  }
+  return `[${parts.join(",")}]`;
 }
 
 export async function readIndex<I, F>(locator: string, key: AESEncryptionKey): Promise<StoredIndex<I, F>> {
