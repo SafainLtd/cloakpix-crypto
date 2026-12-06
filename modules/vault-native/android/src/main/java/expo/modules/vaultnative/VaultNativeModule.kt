@@ -168,6 +168,10 @@ class VaultNativeModule : Module() {
       VaultCrypto.listFileNames(fileOf(dirUri))
     }.runOnQueue(workerScope)
 
+    AsyncFunction("listFileSizes") { dirUri: String ->
+      VaultCrypto.listFileSizes(fileOf(dirUri))
+    }.runOnQueue(workerScope)
+
     AsyncFunction("writeFileAtomic") { uri: String, data: ByteArray ->
       VaultCrypto.writeFileAtomic(fileOf(uri), data)
     }.runOnQueue(interactiveScope)

@@ -432,6 +432,25 @@ internal object VaultCrypto {
     return dir.list()?.toList() ?: Collections.emptyList()
   }
 
+  /**
+   * A folder's files with their sizes, and its subfolders, read in one call. A backup of a big vault needs every
+   * file's size; asking for each from JavaScript was tens of thousands of calls on the JS thread.
+   */
+  fun listFileSizes(dir: File): Map<String, Any> {
+    val names = ArrayList<String>()
+    val sizes = ArrayList<Double>()
+    val dirs = ArrayList<String>()
+    for (entry in dir.listFiles() ?: emptyArray()) {
+      if (entry.isDirectory) {
+        dirs.add(entry.name)
+      } else {
+        names.add(entry.name)
+        sizes.add(entry.length().toDouble())
+      }
+    }
+    return mapOf("names" to names, "sizes" to sizes, "dirs" to dirs)
+  }
+
   fun deviceThermalAndPower(context: Context): Map<String, Boolean> {
     val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
     val lowPower = pm?.isPowerSaveMode == true

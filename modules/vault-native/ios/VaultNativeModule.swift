@@ -207,6 +207,11 @@ public class VaultNativeModule: Module {
     }
     .runOnQueue(workerQueue)
 
+    AsyncFunction("listFileSizes") { (dirUri: String) throws -> [String: Any] in
+      VaultCrypto.listFileSizes(at: try fileURL(dirUri))
+    }
+    .runOnQueue(workerQueue)
+
     AsyncFunction("writeFileAtomic") { (uri: String, data: Data) throws -> Void in
       try VaultCrypto.writeDataAtomic(data, to: try fileURL(uri))
     }

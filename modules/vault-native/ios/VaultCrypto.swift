@@ -439,6 +439,28 @@ internal enum VaultCrypto {
     (try? FileManager.default.contentsOfDirectory(atPath: dirURL.path)) ?? []
   }
 
+  /// A folder's files with their sizes, and its subfolders, read in one call. A backup of a big vault needs every
+  /// file's size; asking for each from JavaScript was tens of thousands of calls on the JS thread.
+  static func listFileSizes(at dirURL: URL) -> [String: Any] {
+    let keys: Set<URLResourceKey> = [.isDirectoryKey, .fileSizeKey]
+    var names: [String] = []
+    var sizes: [Double] = []
+    var dirs: [String] = []
+    let urls = (try? FileManager.default.contentsOfDirectory(at: dirURL, includingPropertiesForKeys: Array(keys), options: [])) ?? []
+    names.reserveCapacity(urls.count)
+    sizes.reserveCapacity(urls.count)
+    for url in urls {
+      guard let values = try? url.resourceValues(forKeys: keys) else { continue }
+      if values.isDirectory == true {
+        dirs.append(url.lastPathComponent)
+      } else {
+        names.append(url.lastPathComponent)
+        sizes.append(Double(values.fileSize ?? 0))
+      }
+    }
+    return ["names": names, "sizes": sizes, "dirs": dirs]
+  }
+
   static func deviceThermalAndPower() -> [String: Bool] {
     let info = ProcessInfo.processInfo
     let thermal = info.thermalState

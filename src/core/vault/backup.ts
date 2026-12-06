@@ -4,7 +4,7 @@ import { Directory, File, FileMode, type FileHandle } from "expo-file-system";
 
 import { isUsableBackupKdf, type BackupKeyInfo } from "@/core/crypto/backup";
 import { bytesToHex, open, randomId, seal, type KdfVersion } from "@/core/crypto/keys";
-import { tempFolder, vaultFolder, vaultsFolder, writeBytesAtomic } from "./store";
+import { listFilesWithSizes, listVaultSubdirNames, tempFolder, vaultFolder, vaultsFolder, writeBytesAtomic } from "./store";
 
 /**
  * A vault's backup file. Little-endian throughout, the same on iPhone and Android:
@@ -146,24 +146,37 @@ export class ChunkHasher {
   }
 }
 
-/** Every file in a vault's folder that goes into a backup, with its path inside the folder. */
-function filesToCopy(dir: Directory, prefix = "", depth = 0): { path: string; file: File }[] {
-  const out: { path: string; file: File }[] = [];
-  for (const entry of dir.list()) {
-    const path = prefix ? `${prefix}/${entry.name}` : entry.name;
-    if (entry instanceof Directory) {
-      if (depth < 3) out.push(...filesToCopy(entry, path, depth + 1));
-    } else if (!NOT_COPIED.has(path) && SAFE_PATH.test(path)) {
-      out.push({ path, file: entry });
-    }
-  }
+/**
+ * Every file in a vault's folder that goes into a backup, with its path inside the folder and its size. The
+ * sizes come with the listing, read off the JS thread: asking for each file's size (and whether it still exists)
+ * from JavaScript was tens of thousands of calls on the JS thread for a big vault, freezing the app each backup.
+ */
+async function filesToCopy(dir: Directory): Promise<{ path: string; size: number }[]> {
+  const listed = (await listFilesWithSizes(dir, 3)) ?? (await listFilesOnJsThread(dir));
+  const out = listed.filter(({ path }) => !NOT_COPIED.has(path) && SAFE_PATH.test(path));
   // index.enc first, so a restore reads the list of items before their files.
   return out.sort((a, b) => (a.path === "index.enc" ? -1 : b.path === "index.enc" ? 1 : a.path < b.path ? -1 : 1));
 }
 
+/** Builds without the native listing: the same a file at a time, letting the screen draw every few hundred files. */
+async function listFilesOnJsThread(dir: Directory, prefix = "", depth = 0, out: { path: string; size: number }[] = []) {
+  for (const entry of dir.list()) {
+    const path = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry instanceof Directory) {
+      if (depth < 3) await listFilesOnJsThread(entry, path, depth + 1, out);
+    } else {
+      out.push({ path, size: entry.size });
+      if (out.length % 500 === 0) await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+  }
+  return out;
+}
+
+const fileAt = (dir: Directory, path: string) => new File(dir, ...path.split("/"));
+
 /** How many bytes a backup of this vault takes, roughly (its files plus a little framing). */
-export function backupSize(locator: string) {
-  return filesToCopy(vaultFolder(locator)).reduce((n, { file }) => n + file.size + 300, 1024);
+export async function backupSize(locator: string) {
+  return (await filesToCopy(vaultFolder(locator))).reduce((n, { size }) => n + size + 300, 1024);
 }
 
 /** A neutral file name: the date, nothing about which vault or how many there are. */
@@ -184,8 +197,9 @@ export async function writeBackup(
   key: BackupKeyInfo,
   { onProgress, keepGoing }: { onProgress?: Progress; keepGoing: () => boolean },
 ): Promise<File> {
-  const files = filesToCopy(vaultFolder(locator));
-  const total = files.reduce((n, { file }) => n + file.size, 0);
+  const root = vaultFolder(locator);
+  const files = await filesToCopy(root);
+  const total = files.reduce((n, { size }) => n + size, 0);
   const created = new Date().toISOString().slice(0, 10);
   const header: BackupHeader = { v: FORMAT_VERSION, created, kdf: key.kdf, salt: key.salt, wrap: key.wrap };
 
@@ -202,8 +216,9 @@ export async function writeBackup(
     await output.writeBytes(u32(headerBytes.length));
     await output.writeBytes(headerBytes);
 
-    for (const { path, file } of files) {
+    for (const { path } of files) {
       // A file deleted since the list was made (an item deleted meanwhile) is left out.
+      const file = fileAt(root, path);
       if (!file.exists) continue;
       const input = file.open(FileMode.ReadOnly);
       try {
@@ -289,8 +304,9 @@ export async function writeIncrementalBackup(
   transport: BackupFolderTransport,
   { onProgress, keepGoing }: { onProgress?: Progress; keepGoing: () => boolean },
 ): Promise<{ uploadedFiles: number; skippedFiles: number; totalBytes: number }> {
-  const files = filesToCopy(vaultFolder(locator));
-  const totalBytes = files.reduce((n, { file }) => n + file.size, 0);
+  const root = vaultFolder(locator);
+  const files = await filesToCopy(root);
+  const totalBytes = files.reduce((n, { size }) => n + size, 0);
 
   // Read previous sealed manifest (if any) to carry forward verified hashes for unchanged immutable blobs.
   const prevByPath = new Map<string, ManifestEntry>();
@@ -332,14 +348,14 @@ export async function writeIncrementalBackup(
     ...files.filter(({ path }) => !isImmutableVaultPath(path)),
   ];
 
+  // Immutable item files the last backup already has, at the same size, are kept as they are without reading them.
+  const unchanged = ({ path, size }: { path: string; size: number }) => {
+    const prev = prevByPath.get(path);
+    return isImmutableVaultPath(path) && prev !== undefined && prev.n === size && hasRemoteWithSize(path, size);
+  };
   // Compute remaining work bytes for smooth progress reporting.
   let workTotal = 0;
-  for (const { path, file } of orderedFiles) {
-    if (!file.exists) continue;
-    const prev = prevByPath.get(path);
-    const unchanged = isImmutableVaultPath(path) && prev !== undefined && prev.n === file.size && hasRemoteWithSize(path, file.size);
-    if (!unchanged) workTotal += file.size;
-  }
+  for (const entry of orderedFiles) if (!unchanged(entry)) workTotal += entry.size;
 
   const manifest: Manifest = { v: 1, files: [] };
   const keepRemotePaths = new Set<string>();
@@ -347,18 +363,19 @@ export async function writeIncrementalBackup(
   let uploadedFiles = 0;
   let skippedFiles = 0;
 
-  for (const { path, file } of orderedFiles) {
+  for (const entry of orderedFiles) {
     if (!keepGoing()) throw new BackupFileError("cancelled");
-    if (!file.exists) continue;
-    const size = file.size;
+    const { path } = entry;
     const prev = prevByPath.get(path);
 
-    if (isImmutableVaultPath(path) && prev !== undefined && prev.n === size && hasRemoteWithSize(path, size)) {
+    if (prev && unchanged(entry)) {
       manifest.files.push({ p: prev.p, n: prev.n, h: prev.h });
       keepRemotePaths.add(path);
       skippedFiles++;
       continue;
     }
+    const file = fileAt(root, path);
+    if (!file.exists) continue;
 
     const { size: hashedSize, hash } = await hashLocalFile(file, keepGoing, (n) => {
       done += n;
@@ -390,6 +407,17 @@ export async function writeIncrementalBackup(
     }
   }
 
+  if (!keepGoing()) throw new BackupFileError("cancelled");
+  // Items deleted for good while this ran are left out, as they would have been had they gone before it started.
+  const present = new Set<string>();
+  for (const kind of ["b", "t"] as const) {
+    for (const name of await listVaultSubdirNames(locator, kind)) present.add(`${kind}/${name}`);
+  }
+  manifest.files = manifest.files.filter(({ p }) => {
+    if (!isImmutableVaultPath(p) || present.has(p)) return true;
+    keepRemotePaths.delete(p);
+    return false;
+  });
   if (!keepGoing()) throw new BackupFileError("cancelled");
   const created = new Date().toISOString().slice(0, 10);
   const header: BackupHeader = {

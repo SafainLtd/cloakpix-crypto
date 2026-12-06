@@ -13,6 +13,7 @@ import {
   nativeDecryptThumbnailImage,
   nativeEncryptFile,
   nativeListFileNames,
+  nativeListFileSizes,
   nativeOpenVideoStream,
   protectFileComplete,
   writeFileAtomic,
@@ -691,6 +692,25 @@ export async function listVaultSubdirNames(locator: string, kind: "b" | "t"): Pr
   const native = await nativeListFileNames(dir.uri);
   if (native !== null) return native;
   return dir.list().map((entry) => entry.name);
+}
+
+/**
+ * Every file in `dir` and its subfolders (`maxDepth` levels down), with its path inside `dir` and its size, read
+ * off the JS thread in one native call per folder. Null on builds without that call.
+ */
+export async function listFilesWithSizes(dir: Directory, maxDepth: number): Promise<{ path: string; size: number }[] | null> {
+  const files: { path: string; size: number }[] = [];
+  const walk = async (folder: Directory, prefix: string, depth: number): Promise<boolean> => {
+    const listed = await nativeListFileSizes(folder.uri);
+    if (!listed) return false;
+    listed.names.forEach((name, i) => files.push({ path: prefix ? `${prefix}/${name}` : name, size: listed.sizes[i] ?? 0 }));
+    if (depth >= maxDepth) return true;
+    for (const sub of listed.dirs) {
+      if (!(await walk(new Directory(folder, sub), prefix ? `${prefix}/${sub}` : sub, depth + 1))) return false;
+    }
+    return true;
+  };
+  return (await walk(dir, "", 0)) ? files : null;
 }
 
 /** Writes the thumbnail sealed with the item's own key, with that key (wrapped) in front, atomically. */

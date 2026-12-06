@@ -41,6 +41,7 @@ type VaultNativeModule = {
   closeVideoStream?(streamId: string): void;
   closeAllVideoStreams?(): void;
   listFileNames?(dirUri: string): Promise<string[]>;
+  listFileSizes?(dirUri: string): Promise<FolderListing>;
   writeFileAtomic(uri: string, data: Uint8Array): Promise<void>;
   excludeFromBackup(uri: string): boolean;
   isExcludedFromBackup(uri: string): boolean;
@@ -207,6 +208,15 @@ export function nativeCloseAllVideoStreams(): void {
 export async function nativeListFileNames(dirUri: string): Promise<string[] | null> {
   if (!VaultNative?.listFileNames) return null;
   return VaultNative.listFileNames(dirUri);
+}
+
+/** A folder's files (`names`, with `sizes` in bytes in the same order) and subfolders (`dirs`). */
+export type FolderListing = { names: string[]; sizes: number[]; dirs: string[] };
+
+/** Lists a folder's files with their sizes off the JS thread; null on builds without it. */
+export async function nativeListFileSizes(dirUri: string): Promise<FolderListing | null> {
+  if (!VaultNative?.listFileSizes) return null;
+  return VaultNative.listFileSizes(dirUri);
 }
 
 /** Writes a file via a sibling temporary file + fsync + atomic rename when native support is present. */
