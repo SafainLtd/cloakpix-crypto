@@ -1,16 +1,20 @@
 import ExpoModulesCore
 import Foundation
 import Darwin
+#if canImport(ExpoVideo)
+import ExpoVideo
+#endif
 
 /**
  Native pieces of the vault that JS can't do well:
 
- - `argon2id`: the passcode key derivation (src/core/crypto/keys.ts), using the reference Argon2
-   C code in ../cpp/argon2. Each lane runs on its own thread.
+ - `argon2id`: the passcode key derivation (src/core/crypto/keys.ts), using the Argon2 C code in
+   ../cpp/argon2 (with ARM64 NEON acceleration). Each lane runs on its own thread.
  - `hardwareKeyLevel` / `hardwareKeyMix`: the passcode's Secure Enclave step (HardwareKey.swift).
- - `excludeFromBackup`: keeps the vault's folders out of iCloud and computer backups. The files
-   are useless without this phone's device secret, so backing them up only costs iCloud space and
-   leaves a vault on a restored phone that can't be opened.
+ - Chunked AES-256-GCM file encryption/decryption, in-memory thumbnail creation/decoding, and
+   zero-disk streaming video playback on prioritized dedicated queues (VaultCrypto.swift,
+   VaultVideoStream.swift).
+ - `excludeFromBackup`: keeps the vault's folders out of iCloud and computer backups.
  - `imageHasLocation` / `videoHasLocation` / `removeImageLocation`: location in copies leaving the
    vault (LocationRemover.swift).
  */
@@ -20,6 +24,10 @@ public class VaultNativeModule: Module {
   private let argon2Queue = DispatchQueue(label: "com.cloakpix.argon2", qos: .userInitiated)
   // Serial, so two calls never both make the hardware key.
   private let hardwareKeyQueue = DispatchQueue(label: "com.cloakpix.hardware-key", qos: .userInitiated)
+  // High-priority concurrent queue for UI-facing work (thumbnails, active viewer decrypts, index/small AES).
+  private let interactiveQueue = DispatchQueue(label: "com.cloakpix.interactive", qos: .userInitiated, attributes: .concurrent)
+  // Background concurrent queue for parallel import workers, cleanup listings, and location checks.
+  private let workerQueue = DispatchQueue(label: "com.cloakpix.workers", qos: .utility, attributes: .concurrent)
   private let clockBootId = securityBootId()
   private let clockTimebase: mach_timebase_info_data_t = {
     var info = mach_timebase_info_data_t()
@@ -30,10 +38,32 @@ public class VaultNativeModule: Module {
   public func definition() -> ModuleDefinition {
     Name("VaultNative")
 
+    OnCreate {
+      #if canImport(ExpoVideo)
+      VideoAssetTransportRegistry.registerProvider(VaultVideoTransportProvider.shared)
+      #endif
+    }
+
+    OnDestroy {
+      VaultVideoStreamRegistry.shared.closeAll()
+    }
+
     Function("securityClock") { () -> [String: Any] in
       // Unlike wall time (or mach_absolute_time), this includes time spent asleep.
       let milliseconds = Double(mach_continuous_time()) * Double(self.clockTimebase.numer) / Double(self.clockTimebase.denom) / 1_000_000
       return ["uptimeMs": milliseconds, "bootId": self.clockBootId]
+    }
+
+    Function("cancelOperation") { (opId: String) -> Void in
+      VaultCancellation.shared.cancel(opId)
+    }
+
+    Function("cancelAllOperations") { () -> Void in
+      VaultCancellation.shared.cancelAll()
+    }
+
+    Function("deviceThermalAndPower") { () -> [String: Bool] in
+      VaultCrypto.deviceThermalAndPower()
     }
 
     AsyncFunction("argon2id") { (password: Data, salt: Data, iterations: Int, memoryKiB: Int, parallelism: Int, length: Int) throws -> Data in
@@ -68,6 +98,7 @@ public class VaultNativeModule: Module {
     AsyncFunction("hardwareKeyLevel") { () -> String? in
       HardwareKey.level
     }
+    .runOnQueue(hardwareKeyQueue)
 
     AsyncFunction("hardwareKeyMix") { (input: Data) throws -> Data in
       guard input.count >= 32 else { throw HardwareKeyException("input too short") }
@@ -80,23 +111,106 @@ public class VaultNativeModule: Module {
     }
     .runOnQueue(hardwareKeyQueue)
 
-    AsyncFunction("writeFileAtomic") { (uri: String, data: Data) throws -> Void in
-      let url = try fileURL(uri)
-      let tmp = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).tmp-\(UUID().uuidString)")
-      do {
-        try data.write(to: tmp)
-        if let handle = try? FileHandle(forWritingTo: tmp) {
-          defer { try? handle.close() }
-          try? handle.synchronize()
-        }
-        if rename(tmp.path, url.path) != 0 {
-          throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-      } catch {
-        try? FileManager.default.removeItem(at: tmp)
-        throw error
-      }
+    AsyncFunction("sealBytes") { (plaintext: Data, key: Data, context: String) throws -> Data in
+      try VaultCrypto.sealBytes(plaintext, keyData: key, context: context)
     }
+    .runOnQueue(interactiveQueue)
+
+    AsyncFunction("openBytes") { (combined: Data, key: Data, context: String) throws -> Data in
+      try VaultCrypto.openBytes(combined, keyData: key, context: context)
+    }
+    .runOnQueue(interactiveQueue)
+
+    AsyncFunction("encryptFile") { (sourceUri: String, destUri: String, masterKey: Data, itemId: String, itemKey: Data?, wrappedKey: Data?, opId: String?) throws -> Double in
+      let size = try VaultCrypto.encryptFile(
+        sourceURL: try fileURL(sourceUri),
+        destURL: try fileURL(destUri),
+        masterKeyData: masterKey,
+        itemId: itemId,
+        itemKeyData: itemKey,
+        wrappedKeyData: wrappedKey,
+        opId: opId
+      )
+      return Double(size)
+    }
+    .runOnQueue(workerQueue)
+
+    AsyncFunction("decryptFile") { (sourceUri: String, destUri: String, masterKey: Data, itemId: String, opId: String?) throws -> Void in
+      try VaultCrypto.decryptFile(
+        sourceURL: try fileURL(sourceUri),
+        destURL: try fileURL(destUri),
+        masterKeyData: masterKey,
+        itemId: itemId,
+        opId: opId
+      )
+    }
+    .runOnQueue(interactiveQueue)
+
+    AsyncFunction("decryptFileBackground") { (sourceUri: String, destUri: String, masterKey: Data, itemId: String, opId: String?) throws -> Void in
+      try VaultCrypto.decryptFile(
+        sourceURL: try fileURL(sourceUri),
+        destURL: try fileURL(destUri),
+        masterKeyData: masterKey,
+        itemId: itemId,
+        opId: opId
+      )
+    }
+    .runOnQueue(workerQueue)
+
+    AsyncFunction("createEncryptedThumbnail") { (sourceUri: String, destUri: String, masterKey: Data, itemId: String, itemKey: Data, wrappedKey: Data, maxShortSide: Int, quality: Double) throws -> Bool in
+      try VaultCrypto.createEncryptedThumbnail(
+        sourceURL: try fileURL(sourceUri),
+        destURL: try fileURL(destUri),
+        masterKeyData: masterKey,
+        itemId: itemId,
+        itemKeyData: itemKey,
+        wrappedKeyData: wrappedKey,
+        maxShortSide: maxShortSide,
+        quality: quality
+      )
+    }
+    .runOnQueue(workerQueue)
+
+    AsyncFunction("decryptThumbnailImage") { (sourceUri: String, masterKey: Data, itemId: String) throws -> VaultImageRef? in
+      try VaultCrypto.decryptThumbnailImage(
+        sourceURL: try fileURL(sourceUri),
+        masterKeyData: masterKey,
+        itemId: itemId
+      )
+    }
+    .runOnQueue(interactiveQueue)
+
+    AsyncFunction("openVideoStream") { (sourceUri: String, masterKey: Data, itemId: String, ext: String) throws -> [String: String]? in
+      #if canImport(ExpoVideo)
+      return try VaultVideoStreamRegistry.shared.openStream(
+        sourceURL: try fileURL(sourceUri),
+        masterKeyData: masterKey,
+        itemId: itemId,
+        ext: ext
+      )
+      #else
+      return nil
+      #endif
+    }
+    .runOnQueue(interactiveQueue)
+
+    Function("closeVideoStream") { (streamId: String) -> Void in
+      VaultVideoStreamRegistry.shared.closeStream(streamId)
+    }
+
+    Function("closeAllVideoStreams") { () -> Void in
+      VaultVideoStreamRegistry.shared.closeAll()
+    }
+
+    AsyncFunction("listFileNames") { (dirUri: String) throws -> [String] in
+      VaultCrypto.listFileNames(at: try fileURL(dirUri))
+    }
+    .runOnQueue(workerQueue)
+
+    AsyncFunction("writeFileAtomic") { (uri: String, data: Data) throws -> Void in
+      try VaultCrypto.writeDataAtomic(data, to: try fileURL(uri))
+    }
+    .runOnQueue(interactiveQueue)
 
     Function("excludeFromBackup") { (uri: String) throws -> Bool in
       var url = try fileURL(uri)
@@ -120,6 +234,7 @@ public class VaultNativeModule: Module {
     AsyncFunction("imageHasLocation") { (uri: String) throws -> Bool in
       try LocationRemover.imageHasLocation(at: try fileURL(uri))
     }
+    .runOnQueue(workerQueue)
 
     AsyncFunction("videoHasLocation") { (uri: String) async throws -> Bool in
       try await LocationRemover.videoHasLocation(at: try fileURL(uri))
@@ -128,6 +243,7 @@ public class VaultNativeModule: Module {
     AsyncFunction("removeImageLocation") { (uri: String) throws -> Bool in
       try LocationRemover.removeFromImage(at: try fileURL(uri))
     }
+    .runOnQueue(workerQueue)
   }
 }
 

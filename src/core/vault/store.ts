@@ -1,8 +1,24 @@
 import { getRandomBytes, type AESEncryptionKey } from "expo-crypto";
 import { Directory, File, FileMode, Paths } from "expo-file-system";
 
-import { bytesToHex, open, randomId, seal, unwrapItemKey, utf8ToBytes, type ItemKey, type KdfVersion } from "@/core/crypto/keys";
-import { excludeFromBackup, protectFileComplete, writeFileAtomic } from "../../../modules/vault-native";
+import { bytesToHex, forgetKeyBytes, open, randomId, rawKeyBytes, seal, unwrapItemKey, utf8ToBytes, type ItemKey, type KdfVersion } from "@/core/crypto/keys";
+import {
+  cancelAllNativeOperations,
+  cancelNativeOperation,
+  excludeFromBackup,
+  nativeCloseAllVideoStreams,
+  nativeCloseVideoStream,
+  nativeCreateEncryptedThumbnail,
+  nativeDecryptFile,
+  nativeDecryptThumbnailImage,
+  nativeEncryptFile,
+  nativeListFileNames,
+  nativeOpenVideoStream,
+  protectFileComplete,
+  writeFileAtomic,
+  type NativeImageRef,
+  type NativeVideoStream,
+} from "../../../modules/vault-native";
 
 /**
  * On-disk layout, inside the app's private Documents folder:
@@ -250,24 +266,39 @@ export async function retargetRecoveryPointers(from: string, to: string) {
 }
 
 /**
- * Finds the vault whose index this master key opens. For when a saved folder name may be out of date:
- * Face ID set up before the vault's passcode changed or it moved to a newer locator (another vault can
- * take the old folder since), or a move that was cut off. `likely`, the saved name, is tried first.
+ * Finds the vault whose index this master key opens and returns both its folder name and the
+ * already-decrypted index, so biometric unlock never decrypts index.enc twice.
  */
-export async function findVaultByMasterKey(key: AESEncryptionKey, likely?: string): Promise<string | null> {
+export async function openVaultByMasterKey<I, F>(
+  key: AESEncryptionKey,
+  likely?: string,
+): Promise<{ locator: string; index: StoredIndex<I, F> } | null> {
   const keyFiles = vaultKeyFiles();
   const ordered = likely ? [...keyFiles.filter((f) => f.parentDirectory.name === likely), ...keyFiles.filter((f) => f.parentDirectory.name !== likely)] : keyFiles;
   for (const keyFile of ordered) {
-    const index = new File(keyFile.parentDirectory, "index.enc");
-    if (!index.exists) continue;
+    const indexFile = new File(keyFile.parentDirectory, "index.enc");
+    if (!indexFile.exists) continue;
     try {
-      await open(await index.bytes(), key, "index");
-      return keyFile.parentDirectory.name;
+      const bytes = await open(await indexFile.bytes(), key, "index");
+      return {
+        locator: keyFile.parentDirectory.name,
+        index: JSON.parse(asciiText(bytes)) as StoredIndex<I, F>,
+      };
     } catch {
       // Another vault's index.
     }
   }
   return null;
+}
+
+/**
+ * Finds the vault whose index this master key opens. For when a saved folder name may be out of date:
+ * Face ID set up before the vault's passcode changed or it moved to a newer locator (another vault can
+ * take the old folder since), or a move that was cut off. `likely`, the saved name, is tried first.
+ */
+export async function findVaultByMasterKey(key: AESEncryptionKey, likely?: string): Promise<string | null> {
+  const found = await openVaultByMasterKey<unknown, unknown>(key, likely);
+  return found ? found.locator : null;
 }
 
 // --- index -------------------------------------------------------------------------------
@@ -387,6 +418,28 @@ function readU32(b: Uint8Array) {
   return (b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24)) >>> 0;
 }
 
+export class CancelledError extends Error {
+  constructor() {
+    super("Operation cancelled");
+    this.name = "CancelledError";
+  }
+}
+
+export function isCancelledError(error: unknown): boolean {
+  if (error instanceof CancelledError) return true;
+  if (error && typeof error === "object") {
+    const e = error as { code?: string; name?: string; message?: string };
+    if (e.code === "ERR_CANCELLED" || e.name === "AbortError" || e.name === "CancelledError") return true;
+    if (typeof e.message === "string" && e.message.includes("Operation cancelled")) return true;
+  }
+  return false;
+}
+
+export type EncryptFileOptions = {
+  master?: AESEncryptionKey;
+  signal?: AbortSignal;
+};
+
 /**
  * Encrypts a file into the vault with its own key, in 1 MB chunks, so large videos never sit in
  * memory whole. The file starts with the item key wrapped by the master key. Each chunk is bound to
@@ -394,10 +447,34 @@ function readU32(b: Uint8Array) {
  * between items or cut off without decryption failing.
  * Returns the plaintext size in bytes.
  */
-export async function encryptFileInto(locator: string, itemKey: ItemKey, id: string, sourceUri: string): Promise<number> {
+export async function encryptFileInto(
+  locator: string,
+  itemKey: ItemKey,
+  id: string,
+  sourceUri: string,
+  options?: EncryptFileOptions,
+): Promise<number> {
+  if (options?.signal?.aborted) throw new CancelledError();
+  const blobsDir = ensure(new Directory(ensureVaultDir(locator), "b"));
+  const dest = new File(blobsDir, id);
+
+  // Fast path: run the entire 1 MiB chunk loop in native code on the concurrent worker pool,
+  // avoiding ~5 JS↔native calls and ~4 MB of buffer copies per megabyte.
+  if (options?.master && typeof rawKeyBytes === "function" && typeof nativeEncryptFile === "function") {
+    const opId = options.signal ? randomId() : null;
+    const onAbort = opId ? () => cancelNativeOperation?.(opId) : undefined;
+    if (onAbort && options.signal) options.signal.addEventListener("abort", onAbort, { once: true });
+    try {
+      const [masterRaw, itemRaw] = await Promise.all([rawKeyBytes(options.master), rawKeyBytes(itemKey.key)]);
+      const nativeSize = await nativeEncryptFile(sourceUri, dest.uri, masterRaw, id, itemRaw, itemKey.wrapped, opId);
+      if (nativeSize !== null) return nativeSize;
+    } finally {
+      if (onAbort && options.signal) options.signal.removeEventListener("abort", onAbort);
+    }
+  }
+
   const source = new File(sourceUri);
   const size = source.size;
-  const blobsDir = ensure(new Directory(ensureVaultDir(locator), "b"));
   // Write to a sibling temp file first so an interrupted import or crash never leaves a truncated blob at `b/<id>`.
   const temp = new File(blobsDir, `.tmp-${id}-${randomId()}`);
   temp.create({ overwrite: true });
@@ -410,6 +487,7 @@ export async function encryptFileInto(locator: string, itemKey: ItemKey, id: str
     await output.writeBytes(itemKey.wrapped);
     let index = 0;
     do {
+      if (options?.signal?.aborted) throw new CancelledError();
       const chunk = await input.readBytes(CHUNK_SIZE);
       const last = (input.offset ?? size) >= size;
       const sealed = await seal(chunk, itemKey.key, `${id}:${index}:${last ? 1 : 0}`);
@@ -419,8 +497,7 @@ export async function encryptFileInto(locator: string, itemKey: ItemKey, id: str
     } while ((input.offset ?? size) < size);
     output.close();
     outputClosed = true;
-    const existing = new File(blobsDir, id);
-    if (existing.exists) existing.delete();
+    if (dest.exists) dest.delete();
     temp.rename(id);
   } catch (error) {
     if (!outputClosed) output.close();
@@ -436,13 +513,26 @@ export async function encryptFileInto(locator: string, itemKey: ItemKey, id: str
   return size;
 }
 
+export type DecryptToTempOptions = {
+  signal?: AbortSignal;
+  background?: boolean;
+};
+
 /**
  * Decrypts an item to a temporary file (deleted on lock) and returns its URI. The copy gets a random
  * name, or `fileName` (in a folder of its own) when it's going to be shared.
+ * Supports cancellation via `options.signal` between chunks.
  */
-export async function decryptToTemp(locator: string, master: AESEncryptionKey, id: string, extension: string, fileName?: string): Promise<string> {
+export async function decryptToTemp(
+  locator: string,
+  master: AESEncryptionKey,
+  id: string,
+  extension: string,
+  fileName?: string,
+  options?: DecryptToTempOptions,
+): Promise<string> {
+  if (options?.signal?.aborted) throw new CancelledError();
   const source = new File(vaultDir(locator), "b", id);
-  const size = source.size;
   const root = tempFolder();
   let target: File;
   if (fileName) {
@@ -452,10 +542,27 @@ export async function decryptToTemp(locator: string, master: AESEncryptionKey, i
   } else {
     target = new File(root, `${randomId()}.${extension || "bin"}`);
   }
+
+  // Fast path: native chunked decryption on interactive or background queue with per-chunk cancel.
+  if (typeof rawKeyBytes === "function" && typeof nativeDecryptFile === "function") {
+    const opId = options?.signal ? randomId() : null;
+    const onAbort = opId ? () => cancelNativeOperation?.(opId) : undefined;
+    if (onAbort && options?.signal) options.signal.addEventListener("abort", onAbort, { once: true });
+    try {
+      const masterRaw = await rawKeyBytes(master);
+      const handled = await nativeDecryptFile(source.uri, target.uri, masterRaw, id, opId, options?.background ?? false);
+      if (handled) return target.uri;
+    } finally {
+      if (onAbort && options?.signal) options.signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  const size = source.size;
   target.create({ overwrite: true });
   protectFileComplete?.(target.uri);
   const input = source.open(FileMode.ReadOnly);
   const output = target.open(FileMode.WriteOnly);
+  let unwrappedItemKey: AESEncryptionKey | null = null;
   try {
     const magic = await input.readBytes(4);
     let key: AESEncryptionKey;
@@ -467,6 +574,7 @@ export async function decryptToTemp(locator: string, master: AESEncryptionKey, i
       const wrapped = await input.readBytes(wrappedLen);
       if (wrapped.length !== wrappedLen) throw new Error("Truncated Cloakpix file");
       key = await unwrapItemKey(wrapped, master, id);
+      unwrappedItemKey = key;
     } else if (magic.length === 4 && startsWith(magic, MAGIC_V1)) {
       key = master;
     } else {
@@ -474,6 +582,7 @@ export async function decryptToTemp(locator: string, master: AESEncryptionKey, i
     }
     let index = 0;
     while ((input.offset ?? size) < size) {
+      if (options?.signal?.aborted) throw new CancelledError();
       const lenBytes = await input.readBytes(4);
       if (lenBytes.length !== 4) throw new Error("Truncated Cloakpix file");
       const length = readU32(lenBytes);
@@ -490,10 +599,67 @@ export async function decryptToTemp(locator: string, master: AESEncryptionKey, i
     target.delete();
     throw error;
   } finally {
+    if (unwrappedItemKey) forgetKeyBytes?.(unwrappedItemKey);
     input.close();
   }
   output.close();
   return target.uri;
+}
+
+/**
+ * Generates and encrypts a CPT2 thumbnail completely in memory on the native worker pool without
+ * writing a plaintext JPEG to disk. Returns true if handled natively, false to fall back to JS.
+ */
+export async function createEncryptedThumbnailNative(
+  locator: string,
+  master: AESEncryptionKey,
+  itemKey: ItemKey,
+  id: string,
+  sourceUri: string,
+  maxShortSide: number,
+  quality: number,
+): Promise<boolean> {
+  const dest = new File(ensure(new Directory(ensureVaultDir(locator), "t")), id);
+  const [masterRaw, itemRaw] = await Promise.all([rawKeyBytes(master), rawKeyBytes(itemKey.key)]);
+  const ok = await nativeCreateEncryptedThumbnail(sourceUri, dest.uri, masterRaw, id, itemRaw, itemKey.wrapped, maxShortSide, quality);
+  return ok === true;
+}
+
+/**
+ * Decrypts a thumbnail directly into a native image SharedRef (UIImage / Bitmap) off the JS thread,
+ * avoiding base64 encoding and JS byte copies. Returns undefined when native decoding isn't available.
+ */
+export async function readThumbnailImage(
+  locator: string,
+  master: AESEncryptionKey,
+  id: string,
+): Promise<NativeImageRef | null | undefined> {
+  const file = new File(vaultDir(locator), "t", id);
+  return nativeDecryptThumbnailImage(file.uri, await rawKeyBytes(master), id);
+}
+
+/** Opens a zero-disk random-access video stream for an encrypted item, or null if unsupported. */
+export async function openVaultVideoStream(
+  locator: string,
+  master: AESEncryptionKey,
+  id: string,
+  extension: string,
+): Promise<NativeVideoStream | null> {
+  const file = new File(vaultDir(locator), "b", id);
+  return nativeOpenVideoStream(file.uri, await rawKeyBytes(master), id, extension);
+}
+
+export const closeVaultVideoStream = nativeCloseVideoStream;
+export const closeAllVaultVideoStreams = nativeCloseAllVideoStreams;
+export { cancelAllNativeOperations };
+
+/** Lists bare filenames in `vaults/<locator>/<kind>` off the JS thread when native support exists. */
+export async function listVaultSubdirNames(locator: string, kind: "b" | "t"): Promise<string[]> {
+  const dir = new Directory(vaultDir(locator), kind);
+  if (!dir.exists) return [];
+  const native = await nativeListFileNames(dir.uri);
+  if (native !== null) return native;
+  return dir.list().map((entry) => entry.name);
 }
 
 /** Writes the thumbnail sealed with the item's own key, with that key (wrapped) in front, atomically. */
@@ -512,7 +678,11 @@ export async function readThumbnail(locator: string, master: AESEncryptionKey, i
       // slice() copies, so the native side never gets a view with an offset into a larger buffer.
       const length = readU32(bytes.slice(4, 8));
       const key = await unwrapItemKey(bytes.slice(8, 8 + length), master, id);
-      return await open(bytes.slice(8 + length), key, `thumb:${id}`);
+      try {
+        return await open(bytes.slice(8 + length), key, `thumb:${id}`);
+      } finally {
+        forgetKeyBytes?.(key);
+      }
     } catch {
       // A thumbnail from before per-item keys whose random nonce happens to start with "CPT2".
     }

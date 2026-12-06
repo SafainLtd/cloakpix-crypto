@@ -5,7 +5,39 @@ import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from "@noble/hashes/
 import { AESEncryptionKey, AESSealedData, aesDecryptAsync, aesEncryptAsync, getRandomBytes } from "expo-crypto";
 import * as SecureStore from "expo-secure-store";
 
-import { argon2id, deleteHardwareKey, hardwareKeyLevel, hardwareKeyMix } from "../../../modules/vault-native";
+import { argon2id, deleteHardwareKey, hardwareKeyLevel, hardwareKeyMix, nativeOpenBytes, nativeSealBytes } from "../../../modules/vault-native";
+
+// Caches raw 32-byte key material per AESEncryptionKey so native crypto calls never serialize on
+// expo-crypto's shared AsyncFunctionQueue. Wiped on vault lock via forgetAllKeyBytes().
+let cachedRawKeys = new WeakMap<AESEncryptionKey, Uint8Array>();
+const activeRawKeys = new Set<Uint8Array>();
+
+export async function rawKeyBytes(key: AESEncryptionKey): Promise<Uint8Array> {
+  const existing = cachedRawKeys.get(key);
+  if (existing) return existing;
+  const raw = (await key.bytes()) as Uint8Array;
+  cachedRawKeys.set(key, raw);
+  activeRawKeys.add(raw);
+  return raw;
+}
+
+/** Zeroes and discards the cached raw bytes for a single key (e.g. a per-item or wrapping key). */
+export function forgetKeyBytes(key: AESEncryptionKey | null | undefined): void {
+  if (!key) return;
+  const raw = cachedRawKeys.get(key);
+  if (raw) {
+    raw.fill(0);
+    activeRawKeys.delete(raw);
+    cachedRawKeys.delete(key);
+  }
+}
+
+/** Zeroes and discards all cached raw AES key bytes. Call when locking or wiping a vault. */
+export function forgetAllKeyBytes(): void {
+  for (const raw of activeRawKeys) raw.fill(0);
+  activeRawKeys.clear();
+  cachedRawKeys = new WeakMap();
+}
 
 /**
  * Which key derivation made a vault's keys. Recorded next to each wrapped key on disk.
@@ -174,6 +206,9 @@ export type ItemKey = { key: AESEncryptionKey; wrapped: Uint8Array };
 export async function newItemKey(master: AESEncryptionKey, itemId: string): Promise<ItemKey> {
   const key = await AESEncryptionKey.generate();
   const raw = (await key.bytes()) as Uint8Array;
+  const copy = raw.slice();
+  cachedRawKeys.set(key, copy);
+  activeRawKeys.add(copy);
   try {
     return { key, wrapped: await seal(raw, master, `item-key:${itemId}`) };
   } finally {
@@ -193,12 +228,18 @@ export async function unwrapItemKey(wrapped: Uint8Array, master: AESEncryptionKe
 
 /** AES-256-GCM. Output is nonce ‖ ciphertext ‖ tag. `context` is bound in as additional data. */
 export async function seal(plaintext: Uint8Array, key: AESEncryptionKey, context: string): Promise<Uint8Array> {
+  const raw = await rawKeyBytes(key);
+  const native = await nativeSealBytes(plaintext, raw, context);
+  if (native) return native;
   const sealed = await aesEncryptAsync(plaintext, key, { additionalData: utf8ToBytes(context) });
   return (await sealed.combined("bytes")) as Uint8Array;
 }
 
 /** Throws if the key is wrong or the data was changed. */
 export async function open(combined: Uint8Array, key: AESEncryptionKey, context: string): Promise<Uint8Array> {
+  const raw = await rawKeyBytes(key);
+  const native = await nativeOpenBytes(combined, raw, context);
+  if (native) return native;
   const sealed = AESSealedData.fromCombined(combined);
   return (await aesDecryptAsync(sealed, key, { additionalData: utf8ToBytes(context), output: "bytes" })) as Uint8Array;
 }
@@ -211,6 +252,7 @@ export async function wrapMasterKey(master: AESEncryptionKey, wrapKey: AESEncryp
     return bytesToHex(await seal(raw, wrapKey, context));
   } finally {
     raw.fill(0);
+    forgetKeyBytes(wrapKey);
   }
 }
 
@@ -225,6 +267,8 @@ export async function unwrapMasterKey(wrapped: string, wrapKey: AESEncryptionKey
     }
   } catch {
     return null;
+  } finally {
+    forgetKeyBytes(wrapKey);
   }
 }
 
@@ -265,6 +309,17 @@ export async function duressRecordKey(master: AESEncryptionKey) {
  */
 export async function biometricTag(master: AESEncryptionKey) {
   return bytesToHex(await fromMasterKey(master, "face-id-tag", 16));
+}
+
+/**
+ * Seals the Face ID folder hint (`cloakpix.biometric-locator.v1`) so the Keychain entry reveals nothing
+ * about which vault folder Face ID opens until after Face ID unlocks the master key.
+ */
+export async function biometricHintKey(master: AESEncryptionKey) {
+  const bytes = await fromMasterKey(master, "face-id-hint", 32);
+  const key = await AESEncryptionKey.import(bytes);
+  bytes.fill(0);
+  return key;
 }
 
 /**

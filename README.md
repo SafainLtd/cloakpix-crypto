@@ -17,8 +17,10 @@ same paths, and each commit here names the app commit it came from.
 | [`src/core/crypto/phrase.ts`](src/core/crypto/phrase.ts) | The twelve-word recovery phrase (nine-word phrases from older vaults still open) |
 | [`src/core/crypto/backup.ts`](src/core/crypto/backup.ts) | The key that opens a backup file, from the recovery phrase alone |
 | [`src/core/crypto/sealedBox.ts`](src/core/crypto/sealedBox.ts) | X-Wing (ML-KEM-768 + X25519, post-quantum hybrid) + HKDF-SHA256 + AES-256-GCM sealed boxes for wrong-passcode photos |
+| [`src/core/crypto/sync.ts`](src/core/crypto/sync.ts) | Multi-device sync: sealed change batches (`CPXO`) and the X-Wing pairing offer |
 | [`src/core/vault/store.ts`](src/core/vault/store.ts) | What's on disk: wrapped keys, the encrypted index, files sealed in 1 MB chunks, emergency passcodes and wipes |
 | [`src/core/vault/backup.ts`](src/core/vault/backup.ts) | The backup file format, with a sealed manifest that catches any change |
+| [`src/core/vault/sync.ts`](src/core/vault/sync.ts) | How synced changes merge, and the layout of the shared sync folder |
 | [`modules/vault-native/ios/HardwareKey.swift`](modules/vault-native/ios/HardwareKey.swift) | The Secure Enclave key (iPhone) |
 | [`modules/vault-native/android/src/main/java/expo/modules/vaultnative/HardwareKey.kt`](modules/vault-native/android/src/main/java/expo/modules/vaultnative/HardwareKey.kt) | The Keystore key: StrongBox, or the TEE (Android) |
 | [`modules/vault-native/`](modules/vault-native/) | The rest of the native Expo module: Argon2id bindings, backup exclusion, monotonic timers and atomic file writes |
@@ -55,6 +57,9 @@ The same thing in plain English: [cloakpix.com/security](https://cloakpix.com/se
 
 - **Not audited yet.** No independent firm has reviewed this code so far. When one does, the report will
   be linked here.
+- **AI reviews.** AI models review this code, and every finding is checked by hand. The reports, with
+  each model's score and what is still open, are in [`reviews/`](reviews/). Latest:
+  [4 December 2026](reviews/2026-12-04-ai-review.md).
 - **It builds inside the app only.** This is app source and an Expo native module, not a standalone
   library. It uses `expo-crypto` (the platform's AES-GCM), `@noble/hashes` (SHA-256, HKDF, and PBKDF2 for
   vaults from the first test builds), `@noble/post-quantum` and `@noble/curves` (X-Wing and X25519 sealed boxes), `@scure/bip39` (the word list) and Apple CryptoKit / Android Keystore.

@@ -1,11 +1,13 @@
 # Encryption layer
 
 `keys.ts` (key derivation and AES-GCM), `phrase.ts` (recovery words), `backup.ts` (the backup key),
-`sealedBox.ts` (X-Wing post-quantum sealed boxes), `../vault/store.ts` (files on disk) and `../vault/backup.ts` (backup files).
-Argon2id, the hardware key, backup exclusion, monotonic timers and atomic writes are native, in the local Expo module `modules/vault-native`.
+`sealedBox.ts` (X-Wing post-quantum sealed boxes), `sync.ts` (sync envelopes and pairing offers),
+`../vault/store.ts` (files on disk), `../vault/backup.ts` (backup files) and `../vault/sync.ts` (sync CRDT).
+Argon2id, the hardware key, bulk AES-256-GCM file/thumbnail crypto, zero-disk streaming video playback,
+backup exclusion, monotonic timers and atomic writes are native, in the local Expo module `modules/vault-native`.
 Screens never import these directly; they go through `src/features/vault/*`.
 
-**Open source.** This folder, `src/core/vault/store.ts`, `src/core/vault/backup.ts` and `modules/vault-native`
+**Open source.** This folder, `src/core/vault/store.ts`, `src/core/vault/backup.ts`, `src/core/vault/sync.ts` and `modules/vault-native`
 are published under Apache-2.0 at [github.com/SafainLtd/cloakpix-crypto](https://github.com/SafainLtd/cloakpix-crypto),
 at the same paths. After changing any of them, commit on main and run `scripts/publish-crypto.sh` from the app
 repo (the public repo's README, SECURITY and LICENSE live in `oss/cloakpix-crypto/`). Nothing else is
@@ -18,10 +20,10 @@ published, so keep this README to how the encryption works: business notes go in
    files can't be attacked anywhere else.
 2. **Passcode → keys (KDF v3).**
    - **Argon2id** (RFC 9106, version 0x13) with 128 MiB of memory, 4 passes and 4 lanes, salted with the
-     device secret + `cloakpix:passcode:v2`, gives 64 bytes `A`. It runs natively (the reference C code from
-     the Argon2 authors, `modules/vault-native/cpp/argon2`, upstream commit `f57e61e`), one thread per lane:
-     106 ms on an M1 Pro simulator, roughly 0.5–1 s on a mid-range phone (lanes on efficiency cores are
-     several times slower). Its output matches `@noble/hashes`' argon2id.
+     device secret + `cloakpix:passcode:v2`, gives 64 bytes `A`. It runs natively (`modules/vault-native/cpp/argon2`,
+     based on upstream commit `f57e61e`, with an ARM64 NEON fast path in `ref.c` gated by `__aarch64__` and
+     `!ARGON2_FORCE_REF`), one thread per lane. Its output is bit-identical to the reference C code and
+     `@noble/hashes`' argon2id.
    - **Hardware key** (`hardwareKeyMix`): `A` goes through a key that never leaves the phone's security
      chip, giving 32 bytes `H`. iOS: a P-256 key in the Secure Enclave (CryptoKit, created with
      `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` + `.privateKeyUsage`, so it works only while the phone
@@ -41,12 +43,14 @@ published, so keep this README to how the encryption works: business notes go in
    the Keychain, only so the same code runs. Emulators use Keystore's software key.
 3. **Master key.** Each vault has a random 256-bit master key, stored only wrapped (AES-256-GCM) by the
    passcode key in `vaults/<locator>/key.json`, and by the recovery key in `recovery/<locator>.json`.
-4. **Everything encrypted with AES-256-GCM** (`expo-crypto`, native). The master key seals the index of
-   items and folders (`index.enc`). Every item gets its **own random 256-bit key**, stored only wrapped by
-   the master key (bound to the item's id) at the start of its content file and its thumbnail file. That
-   key seals the thumbnail and the item's contents in 1 MB chunks. Each chunk is bound to its item,
-   position and "last chunk" flag as additional data, so chunks can't be swapped, reordered or cut off.
-   Files written before per-item keys (`CPX1`, sealed with the master key) are still read.
+4. **Everything encrypted with AES-256-GCM** natively in `modules/vault-native` (CryptoKit on iOS, JCA
+   `AES/GCM/NoPadding` on Android; falls back to `expo-crypto` where the native module isn't present). The master
+   key seals the index of items and folders (`index.enc`). Every item gets its **own random 256-bit key**, stored
+   only wrapped by the master key (bound to the item's id) at the start of its content file and its thumbnail
+   file. That key seals the thumbnail (generated and decrypted directly in memory on the native worker pools) and
+   the item's contents in 1 MB chunks. Each chunk is bound to its item, position and "last chunk" flag as
+   additional data, so chunks can't be swapped, reordered or cut off. Files written before per-item keys (`CPX1`,
+   sealed with the master key) are still read.
 5. **Recovery phrase.** Twelve words from the BIP-39 English list (~132 bits; vaults created earlier use
    nine words, ~99 bits, and still open), run through Argon2id with the device secret
    (`cloakpix:recovery:v2`, no hardware key), unwrap the master key. Leaving the chip out means the phrase
@@ -63,18 +67,25 @@ published, so keep this README to how the encryption works: business notes go in
    folder name that's out of date is resolved the same way.
 7. **Face ID / fingerprint.** Turning it on stores that vault's master key in a Keychain / Keystore item
    that needs a biometric check to read (`requireAuthentication`). Other vaults are never stored there.
-   Unlocking opens the vault whose `index.enc` that key opens, trying the saved folder name first. The
-   name alone isn't trusted: it goes out of date when the vault moves, and another vault can take the
-   old folder (one made with the old passcode). If no vault opens with the key, Face ID is turned off.
+   A folder hint (`cloakpix.biometric-locator.v1`, sealed with `biometricHintKey(master)`) is kept alongside
+   the switch so passcode changes avoid scanning other vaults without revealing which folder Face ID belongs
+   to before Face ID succeeds. Unlocking opens the vault whose `index.enc` that key opens, trying the
+   decrypted folder hint first. The hint alone isn't trusted: it goes out of date when the vault moves, and
+   another vault can take the old folder (one made with the old passcode). If no vault opens with the key,
+   Face ID is turned off.
 8. **Lockout** (failed attempts and the wait) is kept in secure storage, so restarting the app doesn't reset it.
    "Erase after 10 wrong passcodes" and emergency passcodes build on it: see the section below.
-9. **Decrypted copies** (full-size viewing, video playback and export) live in `Caches/open/` and are
-   deleted on lock, when the viewer or share sheet closes, and on launch. On iOS, `Caches/open/`, its
-   subfolders and every decrypted file carry `NSFileProtectionComplete` (`protectFileComplete` in
-   `modules/vault-native`), so a copy left by a crash is unreadable while the phone is locked. An exported copy keeps the
-   item's name, in a folder of its own. Before it's shared, its location is removed in place (unless
-   Remove location when sharing is off); the iOS ImageIO fallback writes its temporary file next to the
-   copy, in the same folder, so it's deleted with it. The vault's encrypted copy keeps its location.
+9. **Decrypted copies & streaming video.** Encrypted videos stream directly from their 1 MB chunks in memory
+   via `modules/vault-native` (`AVAssetResourceLoaderDelegate` on iOS, `ContentProvider` on Android), writing
+   zero plaintext to disk (falling back to `Caches/open/` only where streaming isn't available). Full-size
+   photo viewing and exported copies live in `Caches/open/` and are deleted on lock, when the viewer or share
+   sheet closes, and on launch; locking also cancels any in-flight native file decrypt/encrypt operations. On
+   iOS, `Caches/open/`, its subfolders and every decrypted file carry `NSFileProtectionComplete`
+   (`protectFileComplete` in `modules/vault-native`), so a copy left by a crash is unreadable while the phone
+   is locked. An exported copy keeps the item's name, in a folder of its own. Before it's shared, its location
+   is removed in place (unless Remove location when sharing is off); the iOS ImageIO fallback writes its
+   temporary file next to the copy, in the same folder, so it's deleted with it. The vault's encrypted copy
+   keeps its location.
 10. **Vaults stay out of OS backups.** iOS: `vaults/`, `recovery/` and `intruder/` carry `NSURLIsExcludedFromBackupKey` (set
    when they're created and again on every launch), so they stay out of iCloud and computer backups. Android:
    `allowBackup: false` and Android 12+ data-extraction rules exclude every app-storage domain from
@@ -109,22 +120,27 @@ Off until the person turns it on. Code: `backup.ts` (key), `../vault/backup.ts` 
   with the master key (context `backup-manifest`) listing each path, size and hash (SHA-256 over the native
   SHA-256 of each 1 MB chunk). Files are streamed in 1 MB chunks both ways; videos never sit in memory whole.
   The format is the same on iPhone and Android.
-- **Saving (manual and automatic).** For a manual backup, the file is written to `Caches/open/` (deleted on
-  lock and on launch), shared with the system share sheet (Save to Files / iCloud Drive / Google Drive /
-  AirDrop / a computer) inside `withAutoLockPaused`, then deleted. The vault must still be open when the
-  sheet closes (`isVaultOpen()`); writing stops if it locks. The share sheet doesn't report whether the file
-  was saved, so the date is recorded when it closes. For automatic backups (Pro), the person picks a folder
-  (iCloud Drive, Files, Google Drive, or a folder on the device); Cloakpix keeps a security-scoped bookmark
-  (iOS) or persisted SAF tree URI (Android) inside `backup.enc`, writes the same encrypted `.bak` file on a
-  daily or weekly schedule when the vault is opened, and replaces same-day files atomically via a temp file.
-- **Restoring** ("Restore from a backup" on the welcome and recover screens): pick the file, type the phrase,
-  set a new 6-digit passcode. The header's KDF parameters are bounds-checked first (a file can't ask for
-  gigabytes of memory). The phrase unwraps the master key; a vault this key already opens on this phone is
-  refused (it would give two vaults one phrase). The files are unpacked into a temporary folder and checked
-  against the manifest and the index before anything is put in place. Then this phone's recovery file is
-  written for the same phrase (v2, this phone's device secret), `key.json` is written with the new passcode's
-  key (current KDF, v3) inside the unpacked folder, and the folder moves into `vaults/<locator>` in one step.
-  Backups stay on for the restored vault. Free-plan limits don't apply (they only stop adding).
+- **Saving (manual and automatic).** For a manual backup without a folder set, a single-file v1 `.bak`
+  archive is written to `Caches/open/` (deleted on lock and on launch), shared with the system share sheet
+  (Save to Files / iCloud Drive / Google Drive / AirDrop / a computer) inside `withAutoLockPaused`, then
+  deleted. The vault must still be open when the sheet closes (`isVaultOpen()`); writing stops if it locks.
+  The share sheet doesn't report whether the file was saved, so the date is recorded when it closes. For
+  automatic folder backups, the person picks a folder (iCloud Drive, Files, Google Drive, or a folder on
+  the device); Cloakpix keeps a security-scoped bookmark (iOS) or persisted SAF tree URI (Android) inside
+  `local.enc`, and maintains one incremental v2 backup folder (`backup-<tag>/`) per vault: `header.json`,
+  sealed `manifest.enc`, immutable blobs under `files/b/` and `files/t/`, and hash-versioned metadata under
+  `files/meta/`. Immutable blobs are uploaded before metadata and `manifest.enc` is swapped atomically last,
+  so an interrupted backup leaves the previous committed backup intact and restorable.
+- **Restoring** ("Restore from a backup" on the welcome and recover screens): pick a v1 `.bak` file or a v2
+  backup folder, type the phrase, set a new 6-digit passcode. The header's KDF parameters are bounds-checked
+  first (a file can't ask for gigabytes of memory). The phrase unwraps the master key; a vault this key
+  already opens on this phone is refused (it would give two vaults one phrase). The files are unpacked into
+  a temporary folder and checked against the manifest and the index before anything is put in place (for v2
+  folder backups, `index.enc` and `manifest.enc` are strict while individual missing or damaged media blobs
+  are skipped rather than failing the whole restore). Then this phone's recovery file is written for the
+  same phrase (v2, this phone's device secret), `key.json` is written with the new passcode's key (current
+  KDF, v3) inside the unpacked folder, and the folder moves into `vaults/<locator>` in one step. Backups
+  stay on for the restored vault. Free-plan limits don't apply (they only stop adding).
 - **Wipes don't reach backup files.** The emergency passcode and "Erase after 10 wrong passcodes" shred the
   vaults on this phone; a backup file saved elsewhere still opens with its recovery phrase. An emergency
   passcode's folder never opens with a restored master key (its index is sealed with a derived key), so it
@@ -314,13 +330,16 @@ on disk still records it (`vaultKdfsOnDisk()`):
 - **Folder count on disk.** Inside the app nothing shows how many vaults exist, but someone with the raw
   files (jailbreak, forensic copy) can count the folders under `vaults/`, and the `kdf` field and file
   dates show which vaults were opened since an update. Padding with dummy folders would hide the count.
-- **Streaming playback.** Videos are decrypted to a temporary file before playing. Streaming decryption
-  needs a custom AVPlayer resource loader / ExoPlayer data source.
-- **Automatic backups and sync.** Automatic backups write to a folder the person chose (such as iCloud Drive,
-  Files, or Google Drive) when the vault is opened on a daily or weekly schedule. Multi-device sync
+- **Streaming playback.** Videos stream directly from encrypted 1 MB chunks in memory via
+  `modules/vault-native` (`AVAssetResourceLoaderDelegate` on iOS, `ContentProvider` on Android) with zero
+  plaintext on disk, falling back to a temporary file in `Caches/open/` only on platforms without native
+  streaming.
+- **Automatic backups and sync.** Automatic backups write incrementally to a folder the person chose (such as
+  iCloud Drive, Files, or Google Drive) when the vault is opened on a weekly schedule. Multi-device sync
   (`sync.ts`, `../vault/sync.ts`) pairs devices in person with an X-Wing sealed offer (`cloakpix:pair:v1`) and
   exchanges per-device hash-chained AES-256-GCM op batches (`CPXO` v1, sealed with `syncOpKey(master)` and AAD
-  bound to `vaultId`, `deviceId` and `seq`) plus sharded encrypted blobs in the chosen cloud folder while
+  bound to `vaultId`, `deviceId` and `seq`), per-device compacted snapshots (`ops/<deviceId>/snapshot.cpxs`,
+  `CPXS` v1) with permanent compact tombstones, and sharded encrypted blobs in the chosen cloud folder while
   unlocked. Background backups and sync while locked are not built.
 - **Manual backups record the date when the share sheet closes**, even if the person cancelled it there (the
   share sheet doesn't say). Automatic backups write directly to the chosen folder and only record success

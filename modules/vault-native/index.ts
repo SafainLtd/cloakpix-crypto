@@ -1,11 +1,46 @@
-import { requireOptionalNativeModule } from "expo";
+import { requireOptionalNativeModule, type SharedRefType } from "expo";
+
+export type NativeImageRef = SharedRefType<"image">;
+export type NativeVideoStream = { streamId: string; uri: string };
+export type DeviceThermalAndPower = { lowPowerMode: boolean; thermalBlocked: boolean };
 
 type VaultNativeModule = {
   securityClock(): SecurityClock;
+  cancelOperation?(opId: string): void;
+  cancelAllOperations?(): void;
+  deviceThermalAndPower?(): DeviceThermalAndPower;
   argon2id(password: Uint8Array, salt: Uint8Array, iterations: number, memoryKiB: number, parallelism: number, length: number): Promise<Uint8Array>;
   hardwareKeyLevel(): Promise<HardwareKeyLevel | null>;
   hardwareKeyMix(input: Uint8Array): Promise<Uint8Array>;
   deleteHardwareKey(): Promise<void>;
+  sealBytes?(plaintext: Uint8Array, key: Uint8Array, context: string): Promise<Uint8Array>;
+  openBytes?(combined: Uint8Array, key: Uint8Array, context: string): Promise<Uint8Array>;
+  encryptFile?(
+    sourceUri: string,
+    destUri: string,
+    masterKey: Uint8Array,
+    itemId: string,
+    itemKey: Uint8Array | null,
+    wrappedKey: Uint8Array | null,
+    opId: string | null,
+  ): Promise<number>;
+  decryptFile?(sourceUri: string, destUri: string, masterKey: Uint8Array, itemId: string, opId: string | null): Promise<void>;
+  decryptFileBackground?(sourceUri: string, destUri: string, masterKey: Uint8Array, itemId: string, opId: string | null): Promise<void>;
+  createEncryptedThumbnail?(
+    sourceUri: string,
+    destUri: string,
+    masterKey: Uint8Array,
+    itemId: string,
+    itemKey: Uint8Array,
+    wrappedKey: Uint8Array,
+    maxShortSide: number,
+    quality: number,
+  ): Promise<boolean>;
+  decryptThumbnailImage?(sourceUri: string, masterKey: Uint8Array, itemId: string): Promise<NativeImageRef | null>;
+  openVideoStream?(sourceUri: string, masterKey: Uint8Array, itemId: string, ext: string): Promise<NativeVideoStream | null>;
+  closeVideoStream?(streamId: string): void;
+  closeAllVideoStreams?(): void;
+  listFileNames?(dirUri: string): Promise<string[]>;
   writeFileAtomic(uri: string, data: Uint8Array): Promise<void>;
   excludeFromBackup(uri: string): boolean;
   isExcludedFromBackup(uri: string): boolean;
@@ -35,6 +70,25 @@ export function securityClock(): SecurityClock {
   return { uptimeMs: globalThis.performance?.now() ?? 0, bootId: runtimeBootId };
 }
 
+/** Cancels an in-flight native encryptFile / decryptFile operation between chunks. */
+export function cancelNativeOperation(opId: string): void {
+  VaultNative?.cancelOperation?.(opId);
+}
+
+/** Cancels all in-flight native file encrypt/decrypt operations (called on vault lock/erase). */
+export function cancelAllNativeOperations(): void {
+  VaultNative?.cancelAllOperations?.();
+}
+
+/** Reports whether the device is currently in Low Power Mode or under heavy thermal throttling. */
+export function deviceThermalAndPower(): DeviceThermalAndPower {
+  try {
+    return VaultNative?.deviceThermalAndPower?.() ?? { lowPowerMode: false, thermalBlocked: false };
+  } catch {
+    return { lowPowerMode: false, thermalBlocked: false };
+  }
+}
+
 export type Argon2Params = { iterations: number; memoryKiB: number; parallelism: number; length: number };
 
 /** Argon2id (RFC 9106, version 0x13), run natively off the JS thread. Throws where the module isn't built in. */
@@ -60,6 +114,99 @@ export function hardwareKeyMix(input: Uint8Array): Promise<Uint8Array> {
 /** Deletes the phone's hardware key on full erase so prior derivations can never be recomputed. */
 export async function deleteHardwareKey(): Promise<void> {
   if (VaultNative?.deleteHardwareKey) await VaultNative.deleteHardwareKey();
+}
+
+/** Native AES-256-GCM seal on the interactive queue (off Expo's shared serial queue), or null if unavailable. */
+export async function nativeSealBytes(plaintext: Uint8Array, key: Uint8Array, context: string): Promise<Uint8Array | null> {
+  if (!VaultNative?.sealBytes) return null;
+  return VaultNative.sealBytes(plaintext, key, context);
+}
+
+/** Native AES-256-GCM open on the interactive queue (off Expo's shared serial queue), or null if unavailable. */
+export async function nativeOpenBytes(combined: Uint8Array, key: Uint8Array, context: string): Promise<Uint8Array | null> {
+  if (!VaultNative?.openBytes) return null;
+  return VaultNative.openBytes(combined, key, context);
+}
+
+/** Native chunked CPX2 file encryption on the background worker pool. Returns plaintext byte count, or null if unavailable. */
+export async function nativeEncryptFile(
+  sourceUri: string,
+  destUri: string,
+  masterKey: Uint8Array,
+  itemId: string,
+  itemKey: Uint8Array | null,
+  wrappedKey: Uint8Array | null,
+  opId: string | null = null,
+): Promise<number | null> {
+  if (!VaultNative?.encryptFile) return null;
+  return VaultNative.encryptFile(sourceUri, destUri, masterKey, itemId, itemKey, wrappedKey, opId);
+}
+
+/** Native chunked CPX2/CPX1 file decryption on the interactive (default) or background queue. Returns true if handled natively. */
+export async function nativeDecryptFile(
+  sourceUri: string,
+  destUri: string,
+  masterKey: Uint8Array,
+  itemId: string,
+  opId: string | null = null,
+  background = false,
+): Promise<boolean> {
+  const fn = background ? VaultNative?.decryptFileBackground : VaultNative?.decryptFile;
+  if (!fn) return false;
+  await fn(sourceUri, destUri, masterKey, itemId, opId);
+  return true;
+}
+
+/** Generates and encrypts a CPT2 thumbnail entirely in memory without writing a plaintext JPEG to disk. */
+export async function nativeCreateEncryptedThumbnail(
+  sourceUri: string,
+  destUri: string,
+  masterKey: Uint8Array,
+  itemId: string,
+  itemKey: Uint8Array,
+  wrappedKey: Uint8Array,
+  maxShortSide: number,
+  quality: number,
+): Promise<boolean | null> {
+  if (!VaultNative?.createEncryptedThumbnail) return null;
+  return VaultNative.createEncryptedThumbnail(sourceUri, destUri, masterKey, itemId, itemKey, wrappedKey, maxShortSide, quality);
+}
+
+/** Decrypts a CPT2/CPT1 thumbnail directly into a native image SharedRef (UIImage / Bitmap) for expo-image. */
+export async function nativeDecryptThumbnailImage(
+  sourceUri: string,
+  masterKey: Uint8Array,
+  itemId: string,
+): Promise<NativeImageRef | null | undefined> {
+  if (!VaultNative?.decryptThumbnailImage) return undefined;
+  return VaultNative.decryptThumbnailImage(sourceUri, masterKey, itemId);
+}
+
+/** Opens a zero-disk random-access streaming video reader for an encrypted CPX2/CPX1 file. */
+export async function nativeOpenVideoStream(
+  sourceUri: string,
+  masterKey: Uint8Array,
+  itemId: string,
+  ext: string,
+): Promise<NativeVideoStream | null> {
+  if (!VaultNative?.openVideoStream) return null;
+  return VaultNative.openVideoStream(sourceUri, masterKey, itemId, ext);
+}
+
+/** Closes one active video stream and zeroes its cached chunks. */
+export function nativeCloseVideoStream(streamId: string): void {
+  VaultNative?.closeVideoStream?.(streamId);
+}
+
+/** Closes all active video streams (called on vault lock, switch, or erase). */
+export function nativeCloseAllVideoStreams(): void {
+  VaultNative?.closeAllVideoStreams?.();
+}
+
+/** Lists bare file names in a directory on the background worker queue, or null if unavailable. */
+export async function nativeListFileNames(dirUri: string): Promise<string[] | null> {
+  if (!VaultNative?.listFileNames) return null;
+  return VaultNative.listFileNames(dirUri);
 }
 
 /** Writes a file via a sibling temporary file + fsync + atomic rename when native support is present. */

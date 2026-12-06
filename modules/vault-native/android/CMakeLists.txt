@@ -1,7 +1,8 @@
 cmake_minimum_required(VERSION 3.22.1)
 project(vaultnative C)
 
-# The reference Argon2 code shared with iOS (../cpp/argon2). opt.c needs x86 SSE, so ref.c it is.
+# Shared Argon2 C sources with iOS (../cpp/argon2). Based on upstream ref.c (opt.c needs x86 SSE),
+# with an ARM64 NEON fast path for Blake2/G rounds (bit-identical to the portable reference).
 set(ARGON2_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../cpp/argon2)
 
 add_library(vaultnative SHARED

@@ -1,7 +1,7 @@
 Pod::Spec.new do |s|
   s.name           = 'VaultNative'
   s.version        = '1.0.0'
-  s.summary        = 'Argon2id key derivation, the Secure Enclave passcode key and backup exclusion for the Cloakpix vault.'
+  s.summary        = 'Argon2id key derivation, Secure Enclave passcode key, native AES-256-GCM crypto, streaming video and backup exclusion for the Cloakpix vault.'
   s.description    = s.summary
   s.license        = 'Apache-2.0'
   s.author         = 'Cloakpix'
@@ -12,9 +12,11 @@ Pod::Spec.new do |s|
   s.static_framework = true
 
   s.dependency 'ExpoModulesCore'
+  s.dependency 'ExpoVideo'
 
   # The podspec sits at the module root so iOS and Android build the same Argon2 C sources in cpp/.
-  # Only the reference (portable) implementation: opt.c needs x86 SSE.
+  # Based on upstream ref.c (opt.c needs x86 SSE) with an ARM64 NEON fast path for Blake2/G rounds
+  # (gated by __aarch64__ and !ARGON2_FORCE_REF, bit-identical to the portable reference).
   s.source_files = [
     'ios/**/*.swift',
     'cpp/argon2/include/argon2.h',

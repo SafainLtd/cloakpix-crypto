@@ -1,0 +1,8 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <application>
+    <provider
+      android:name="expo.modules.vaultnative.VaultVideoProvider"
+      android:authorities="${applicationId}.vault-video"
+      android:exported="false" />
+  </application>
+</manifest>

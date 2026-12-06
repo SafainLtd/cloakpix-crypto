@@ -26,7 +26,111 @@
 #include "blake2/blake2-impl.h"
 #include "blake2/blake2.h"
 
+#if defined(__aarch64__) && !defined(ARGON2_FORCE_REF)
+#include <arm_neon.h>
 
+static BLAKE2_INLINE uint64x2_t fBlaMka_neon(uint64x2_t x, uint64x2_t y) {
+    uint32x2_t xl = vmovn_u64(x);
+    uint32x2_t yl = vmovn_u64(y);
+    uint64x2_t xy = vmull_u32(xl, yl);
+    return vaddq_u64(vaddq_u64(x, y), vshlq_n_u64(xy, 1));
+}
+
+static BLAKE2_INLINE uint64x2_t rotr64_32_neon(uint64x2_t x) {
+    return vreinterpretq_u64_u32(vrev64q_u32(vreinterpretq_u32_u64(x)));
+}
+
+static BLAKE2_INLINE uint64x2_t rotr64_24_neon(uint64x2_t x, uint8x16_t tbl) {
+    return vreinterpretq_u64_u8(vqtbl1q_u8(vreinterpretq_u8_u64(x), tbl));
+}
+
+static BLAKE2_INLINE uint64x2_t rotr64_16_neon(uint64x2_t x, uint8x16_t tbl) {
+    return vreinterpretq_u64_u8(vqtbl1q_u8(vreinterpretq_u8_u64(x), tbl));
+}
+
+static BLAKE2_INLINE uint64x2_t rotr64_63_neon(uint64x2_t x) {
+    return vsriq_n_u64(vshlq_n_u64(x, 1), x, 63);
+}
+
+#define G_NEON(a, b, c, d, tbl24, tbl16)                                       \
+    do {                                                                       \
+        a = fBlaMka_neon(a, b);                                                \
+        d = rotr64_32_neon(veorq_u64(d, a));                                   \
+        c = fBlaMka_neon(c, d);                                                \
+        b = rotr64_24_neon(veorq_u64(b, c), tbl24);                            \
+        a = fBlaMka_neon(a, b);                                                \
+        d = rotr64_16_neon(veorq_u64(d, a), tbl16);                            \
+        c = fBlaMka_neon(c, d);                                                \
+        b = rotr64_63_neon(veorq_u64(b, c));                                   \
+    } while ((void)0, 0)
+
+#define BLAKE2_ROUND_NEON(t0, t1, t2, t3, t4, t5, t6, t7, tbl24, tbl16)        \
+    do {                                                                       \
+        uint64x2_t tmp;                                                        \
+        G_NEON(t0, t2, t4, t6, tbl24, tbl16);                                  \
+        G_NEON(t1, t3, t5, t7, tbl24, tbl16);                                  \
+        tmp = vextq_u64(t2, t3, 1);                                            \
+        t3 = vextq_u64(t3, t2, 1);                                             \
+        t2 = tmp;                                                              \
+        tmp = t4;                                                              \
+        t4 = t5;                                                               \
+        t5 = tmp;                                                              \
+        tmp = vextq_u64(t7, t6, 1);                                            \
+        t7 = vextq_u64(t6, t7, 1);                                             \
+        t6 = tmp;                                                              \
+        G_NEON(t0, t2, t4, t6, tbl24, tbl16);                                  \
+        G_NEON(t1, t3, t5, t7, tbl24, tbl16);                                  \
+        tmp = vextq_u64(t3, t2, 1);                                            \
+        t3 = vextq_u64(t2, t3, 1);                                             \
+        t2 = tmp;                                                              \
+        tmp = t4;                                                              \
+        t4 = t5;                                                               \
+        t5 = tmp;                                                              \
+        tmp = vextq_u64(t6, t7, 1);                                            \
+        t7 = vextq_u64(t7, t6, 1);                                             \
+        t6 = tmp;                                                              \
+    } while ((void)0, 0)
+
+static void fill_block(const block *prev_block, const block *ref_block,
+                       block *next_block, int with_xor) {
+    static const uint8_t tbl24_bytes[16] = {
+        3, 4, 5, 6, 7, 0, 1, 2, 11, 12, 13, 14, 15, 8, 9, 10
+    };
+    static const uint8_t tbl16_bytes[16] = {
+        2, 3, 4, 5, 6, 7, 0, 1, 10, 11, 12, 13, 14, 15, 8, 9
+    };
+    const uint8x16_t tbl24 = vld1q_u8(tbl24_bytes);
+    const uint8x16_t tbl16 = vld1q_u8(tbl16_bytes);
+
+    uint64x2_t block_XY[ARGON2_OWORDS_IN_BLOCK];
+    uint64x2_t state[ARGON2_OWORDS_IN_BLOCK];
+    unsigned i;
+
+    for (i = 0; i < ARGON2_OWORDS_IN_BLOCK; ++i) {
+        uint64x2_t r = veorq_u64(vld1q_u64(ref_block->v + 2 * i),
+                                 vld1q_u64(prev_block->v + 2 * i));
+        state[i] = r;
+        block_XY[i] = with_xor ? veorq_u64(r, vld1q_u64(next_block->v + 2 * i)) : r;
+    }
+
+    for (i = 0; i < 8; ++i) {
+        unsigned base = 8 * i;
+        BLAKE2_ROUND_NEON(state[base + 0], state[base + 1], state[base + 2],
+                          state[base + 3], state[base + 4], state[base + 5],
+                          state[base + 6], state[base + 7], tbl24, tbl16);
+    }
+
+    for (i = 0; i < 8; ++i) {
+        BLAKE2_ROUND_NEON(state[i + 0], state[i + 8], state[i + 16],
+                          state[i + 24], state[i + 32], state[i + 40],
+                          state[i + 48], state[i + 56], tbl24, tbl16);
+    }
+
+    for (i = 0; i < ARGON2_OWORDS_IN_BLOCK; ++i) {
+        vst1q_u64(next_block->v + 2 * i, veorq_u64(block_XY[i], state[i]));
+    }
+}
+#else
 /*
  * Function fills a new memory block and optionally XORs the old block over the new one.
  * @next_block must be initialized.
@@ -79,6 +183,7 @@ static void fill_block(const block *prev_block, const block *ref_block,
     copy_block(next_block, &block_tmp);
     xor_block(next_block, &blockR);
 }
+#endif
 
 static void next_addresses(block *address_block, block *input_block,
                            const block *zero_block) {

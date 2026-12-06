@@ -27,11 +27,14 @@ import { tempFolder, vaultFolder, vaultsFolder, writeBytesAtomic } from "./store
 
 const MAGIC = [0x43, 0x50, 0x58, 0x42]; // "CPXB"
 const FORMAT_VERSION = 1;
+const FOLDER_FORMAT_VERSION = 2;
 const CHUNK = 1024 * 1024;
 const MAX_HEADER = 64 * 1024;
 const MAX_MANIFEST = 64 * 1024 * 1024;
 const MANIFEST_CONTEXT = "backup-manifest";
 const SETTINGS_CONTEXT = "backup-settings";
+export const FOLDER_BACKUP_HEADER = "header.json";
+export const FOLDER_BACKUP_MANIFEST = "manifest.enc";
 
 /** The vault's backup settings, inside its folder and sealed with its master key. Never copied into a backup. */
 const SETTINGS_FILE = "backup.enc";
@@ -39,9 +42,26 @@ const NOT_COPIED = new Set(["key.json", SETTINGS_FILE, "local.enc", "sync.enc"])
 // One to four path segments of plain characters, none starting with a dot (so never "." or "..").
 const SAFE_PATH = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}(\/[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}){0,3}$/;
 
-export type BackupHeader = BackupKeyInfo & { v: 1; created: string };
-type ManifestEntry = { p: string; n: number; h: string };
+export type BackupHeader = BackupKeyInfo & { v: 1 | 2; created: string; totalBytes?: number };
+type ManifestEntry = {
+  p: string;
+  n: number;
+  h: string;
+  /** Optional remote relative path under `files/` (used for versioned mutable metadata so interrupted runs never clobber the prior backup). */
+  r?: string;
+};
 type Manifest = { v: 1; files: ManifestEntry[] };
+
+/** Minimal folder transport shared with syncTransport.ts for incremental folder backups & restores. */
+export interface BackupFolderTransport {
+  list(dirPath: string): Promise<{ name: string; isDirectory?: boolean; size?: number }[]>;
+  mkdir(dirPath: string): Promise<void>;
+  read(filePath: string): Promise<Uint8Array | null>;
+  writeAtomic(filePath: string, bytes: Uint8Array): Promise<void>;
+  delete(filePath: string): Promise<void>;
+  uploadFile(localUri: string, remotePath: string): Promise<void>;
+  downloadFile(remotePath: string, localUri: string): Promise<boolean>;
+}
 
 export type Progress = (done: number, total: number) => void;
 
@@ -233,6 +253,280 @@ export function deleteBackupFile(file: File) {
   if (folder.exists) folder.delete();
 }
 
+async function hashLocalFile(file: File, keepGoing: () => boolean, onChunk?: (n: number) => void): Promise<{ size: number; hash: string }> {
+  const input = file.open(FileMode.ReadOnly);
+  try {
+    const size = input.size ?? 0;
+    const hasher = new ChunkHasher();
+    let left = size;
+    while (left > 0) {
+      if (!keepGoing()) throw new BackupFileError("cancelled");
+      const chunk = await readExact(input, Math.min(CHUNK, left));
+      await hasher.add(chunk);
+      left -= chunk.length;
+      onChunk?.(chunk.length);
+    }
+    return { size, hash: hasher.hex() };
+  } finally {
+    input.close();
+  }
+}
+
+const isImmutableVaultPath = (path: string) => path.startsWith("b/") || path.startsWith("t/");
+
+/**
+ * Incremental, resumable folder backup (format v2).
+ *
+ * Streams new or changed encrypted files directly into `<backupRoot>/files/<path>` without creating a
+ * monolithic local archive (eliminating Android's 2× space copy and iCloud Drive's 50 GB single-file limit).
+ * Immutable item blobs (`b/<id>`, `t/<id>`) already present in the backup folder with matching size are
+ * skipped on subsequent runs and resumed seamlessly if an earlier run was interrupted.
+ */
+export async function writeIncrementalBackup(
+  locator: string,
+  master: AESEncryptionKey,
+  key: BackupKeyInfo,
+  transport: BackupFolderTransport,
+  { onProgress, keepGoing }: { onProgress?: Progress; keepGoing: () => boolean },
+): Promise<{ uploadedFiles: number; skippedFiles: number; totalBytes: number }> {
+  const files = filesToCopy(vaultFolder(locator));
+  const totalBytes = files.reduce((n, { file }) => n + file.size, 0);
+
+  // Read previous sealed manifest (if any) to carry forward verified hashes for unchanged immutable blobs.
+  const prevByPath = new Map<string, ManifestEntry>();
+  const existingManifestBytes = await transport.read(FOLDER_BACKUP_MANIFEST).catch(() => null);
+  if (existingManifestBytes) {
+    try {
+      const prev = JSON.parse(fromAscii(await open(existingManifestBytes, master, MANIFEST_CONTEXT))) as Manifest;
+      if (prev && Array.isArray(prev.files)) {
+        for (const entry of prev.files) prevByPath.set(entry.p, entry);
+      }
+    } catch {
+      // Unreadable or different key; rebuild manifest from scratch while still reusing present files.
+    }
+  }
+  if (!keepGoing()) throw new BackupFileError("cancelled");
+
+  // List existing remote `files/b`, `files/t`, and `files/meta` once so incremental skips & crash resumes are O(1) lookups.
+  const remoteFiles = new Map<string, number | undefined>();
+  for (const sub of ["b", "t", "meta"]) {
+    const listed = await transport.list(`files/${sub}`).catch(() => []);
+    for (const entry of listed) {
+      if (!entry.isDirectory) remoteFiles.set(`${sub}/${entry.name}`, entry.size);
+    }
+  }
+  if (!keepGoing()) throw new BackupFileError("cancelled");
+
+  const hasRemoteWithSize = (remoteRel: string, size: number) => {
+    if (!remoteFiles.has(remoteRel)) return false;
+    const remoteSize = remoteFiles.get(remoteRel);
+    return remoteSize === undefined || remoteSize === size;
+  };
+
+  // Upload immutable blobs (`b/`, `t/`) BEFORE mutable metadata (`index.enc`, `search.enc`), and store
+  // mutable files under hash-versioned `files/meta/<hash16>-<name>` paths. Because the previous committed
+  // `manifest.enc` still points at its own metadata files and blobs until the final atomic manifest swap,
+  // locking or crashing at any point mid-backup leaves the previous backup 100% intact and restorable.
+  const orderedFiles = [
+    ...files.filter(({ path }) => isImmutableVaultPath(path)),
+    ...files.filter(({ path }) => !isImmutableVaultPath(path)),
+  ];
+
+  // Compute remaining work bytes for smooth progress reporting.
+  let workTotal = 0;
+  for (const { path, file } of orderedFiles) {
+    if (!file.exists) continue;
+    const prev = prevByPath.get(path);
+    const unchanged = isImmutableVaultPath(path) && prev !== undefined && prev.n === file.size && hasRemoteWithSize(path, file.size);
+    if (!unchanged) workTotal += file.size;
+  }
+
+  const manifest: Manifest = { v: 1, files: [] };
+  const keepRemotePaths = new Set<string>();
+  let done = 0;
+  let uploadedFiles = 0;
+  let skippedFiles = 0;
+
+  for (const { path, file } of orderedFiles) {
+    if (!keepGoing()) throw new BackupFileError("cancelled");
+    if (!file.exists) continue;
+    const size = file.size;
+    const prev = prevByPath.get(path);
+
+    if (isImmutableVaultPath(path) && prev !== undefined && prev.n === size && hasRemoteWithSize(path, size)) {
+      manifest.files.push({ p: prev.p, n: prev.n, h: prev.h });
+      keepRemotePaths.add(path);
+      skippedFiles++;
+      continue;
+    }
+
+    const { size: hashedSize, hash } = await hashLocalFile(file, keepGoing, (n) => {
+      done += n;
+      onProgress?.(done, Math.max(1, workTotal));
+    });
+    if (!keepGoing()) throw new BackupFileError("cancelled");
+
+    if (isImmutableVaultPath(path)) {
+      // Resuming an interrupted backup: if this immutable file already finished uploading before the
+      // previous run was cut off, don't copy it over the wire again.
+      if (hasRemoteWithSize(path, hashedSize)) {
+        skippedFiles++;
+      } else {
+        await transport.uploadFile(file.uri, `files/${path}`);
+        uploadedFiles++;
+      }
+      manifest.files.push({ p: path, n: hashedSize, h: hash });
+      keepRemotePaths.add(path);
+    } else {
+      const versionedRel = `meta/${hash.slice(0, 16)}-${path.replace(/\//g, "_")}`;
+      if (hasRemoteWithSize(versionedRel, hashedSize)) {
+        skippedFiles++;
+      } else {
+        await transport.uploadFile(file.uri, `files/${versionedRel}`);
+        uploadedFiles++;
+      }
+      manifest.files.push({ p: path, n: hashedSize, h: hash, r: versionedRel });
+      keepRemotePaths.add(versionedRel);
+    }
+  }
+
+  if (!keepGoing()) throw new BackupFileError("cancelled");
+  const created = new Date().toISOString().slice(0, 10);
+  const header: BackupHeader = {
+    v: FOLDER_FORMAT_VERSION,
+    created,
+    kdf: key.kdf,
+    salt: key.salt,
+    wrap: key.wrap,
+    totalBytes,
+  };
+  await transport.writeAtomic(FOLDER_BACKUP_HEADER, ascii(asciiJson(header)));
+  const sealedManifest = await seal(ascii(asciiJson(manifest)), master, MANIFEST_CONTEXT);
+  await transport.writeAtomic(FOLDER_BACKUP_MANIFEST, sealedManifest);
+  onProgress?.(Math.max(1, workTotal), Math.max(1, workTotal));
+
+  // Prune blobs and superseded versioned metadata no longer referenced by the committed manifest.
+  for (const remotePath of remoteFiles.keys()) {
+    if (!keepGoing()) break;
+    if (!keepRemotePaths.has(remotePath)) {
+      await transport.delete(`files/${remotePath}`).catch(() => {});
+    }
+  }
+
+  return { uploadedFiles, skippedFiles, totalBytes };
+}
+
+/** Reads and validates an incremental v2 folder backup's `header.json`. */
+export async function readFolderBackupHeader(transport: BackupFolderTransport): Promise<{ header: BackupHeader; size: number }> {
+  const bytes = await transport.read(FOLDER_BACKUP_HEADER).catch(() => null);
+  if (!bytes || !bytes.length || bytes.length > MAX_HEADER) throw new BackupFileError("not-a-backup");
+  let header: BackupHeader;
+  try {
+    header = JSON.parse(fromAscii(bytes)) as BackupHeader;
+  } catch {
+    throw new BackupFileError("not-a-backup");
+  }
+  if (typeof header !== "object" || header === null || typeof header.v !== "number") throw new BackupFileError("not-a-backup");
+  if (header.v > FOLDER_FORMAT_VERSION) throw new BackupFileError("newer");
+  if (!isUsableBackupKdf(header.kdf, header.salt) || typeof header.wrap !== "string" || !/^[0-9a-f]{80,200}$/.test(header.wrap)) {
+    throw new BackupFileError("not-a-backup");
+  }
+  return { header, size: typeof header.totalBytes === "number" && header.totalBytes > 0 ? header.totalBytes : 0 };
+}
+
+/**
+ * Unpacks and cryptographically verifies an incremental v2 folder backup into a temporary staging
+ * directory, verifying every file's size and chunked SHA-256 hash against the sealed `manifest.enc`.
+ *
+ * `index.enc` is strictly required and verified. Individual damaged or missing media blobs (`b/`, `t/`)
+ * or optional `search.enc` are dropped and reported via `onSkipped` instead of aborting the whole restore,
+ * so one corrupted file in cloud storage cannot lock the person out of the rest of their vault.
+ */
+export async function unpackFolderBackup(
+  transport: BackupFolderTransport,
+  master: AESEncryptionKey,
+  onProgress?: Progress,
+  cancelled: () => boolean = () => false,
+  onSkipped?: (path: string) => void,
+): Promise<Directory> {
+  const staging = new Directory(tempFolder(), randomId());
+  staging.create({ idempotent: true });
+  try {
+    const manifestBytes = await transport.read(FOLDER_BACKUP_MANIFEST);
+    if (!manifestBytes || manifestBytes.length > MAX_MANIFEST) throw new BackupFileError("damaged");
+    let manifest: Manifest;
+    try {
+      manifest = JSON.parse(fromAscii(await open(manifestBytes, master, MANIFEST_CONTEXT))) as Manifest;
+    } catch {
+      throw new BackupFileError("damaged");
+    }
+    if (!manifest || !Array.isArray(manifest.files) || !manifest.files.length) throw new BackupFileError("damaged");
+
+    const seen = new Set<string>();
+    const total = manifest.files.reduce((n, f) => n + f.n, 0);
+    let done = 0;
+
+    for (const entry of manifest.files) {
+      if (cancelled()) throw new BackupFileError("cancelled");
+      const remoteRel = entry.r ?? entry.p;
+      if (!SAFE_PATH.test(entry.p) || !SAFE_PATH.test(remoteRel) || NOT_COPIED.has(entry.p) || seen.has(entry.p)) {
+        throw new BackupFileError("damaged");
+      }
+      seen.add(entry.p);
+
+      const parts = entry.p.split("/");
+      let dir = staging;
+      for (const part of parts.slice(0, -1)) {
+        dir = new Directory(dir, part);
+        if (!dir.exists) dir.create({ idempotent: true });
+      }
+      const target = new File(dir, parts[parts.length - 1]);
+      const isIndex = entry.p === "index.enc";
+
+      let ok = false;
+      try {
+        ok = await transport.downloadFile(`files/${remoteRel}`, target.uri);
+      } catch (error) {
+        if (cancelled()) throw new BackupFileError("cancelled");
+        if (isIndex) throw error;
+        ok = false;
+      }
+
+      if (!ok || !target.exists) {
+        if (isIndex) throw new BackupFileError("damaged");
+        if (target.exists) target.delete();
+        done += entry.n;
+        onProgress?.(done, Math.max(1, total));
+        onSkipped?.(entry.p);
+        continue;
+      }
+
+      const { size, hash } = await hashLocalFile(target, () => !cancelled(), (n) => {
+        done += n;
+        onProgress?.(done, Math.max(1, total));
+      });
+      if (size !== entry.n || hash !== entry.h) {
+        if (isIndex) throw new BackupFileError("damaged");
+        if (target.exists) target.delete();
+        onSkipped?.(entry.p);
+      }
+    }
+
+    const index = new File(staging, "index.enc");
+    if (!index.exists) throw new BackupFileError("damaged");
+    try {
+      await open(await index.bytes(), master, "index");
+    } catch {
+      throw new BackupFileError("damaged");
+    }
+    if (cancelled()) throw new BackupFileError("cancelled");
+    return staging;
+  } catch (error) {
+    if (staging.exists) staging.delete();
+    throw error instanceof BackupFileError ? error : new BackupFileError("damaged");
+  }
+}
+
 // --- reading ------------------------------------------------------------------------------
 
 /** Reads and checks a backup's header. Throws BackupFileError("not-a-backup" | "newer") for anything else. */
@@ -368,7 +662,13 @@ export async function installRestoredVault(staging: Directory, locator: string, 
 
 // --- the vault's backup settings -----------------------------------------------------------
 
-export type BackupSettings = { v: 1; lastBackupAt: string | null; key: BackupKeyInfo };
+export type BackupSettings = {
+  v: 1;
+  lastBackupAt: string | null;
+  key: BackupKeyInfo;
+  /** Non-zero if the last backup omitted cloud-only synced items that weren't downloaded locally. */
+  lastPartialCount?: number;
+};
 
 export async function readBackupSettings(locator: string, master: AESEncryptionKey): Promise<BackupSettings | null> {
   const file = new File(vaultFolder(locator), SETTINGS_FILE);

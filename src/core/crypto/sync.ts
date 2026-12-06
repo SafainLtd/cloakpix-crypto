@@ -26,6 +26,9 @@ import { openSealedBox, sealToPublicKey } from "./sealedBox";
 const OP_MAGIC = utf8ToBytes("CPXO");
 const OP_VERSION = 1;
 const OP_AAD_PREFIX = "cloakpix:sync-op:v1:";
+const SNAPSHOT_MAGIC = utf8ToBytes("CPXS");
+const SNAPSHOT_VERSION = 1;
+const SNAPSHOT_AAD_PREFIX = "cloakpix:sync-snapshot:v1:";
 const PAIR_CONTEXT = "cloakpix:pair:v1";
 
 export type SyncBatchHeader = {
@@ -134,6 +137,39 @@ export async function openSyncBatch<Op>(
   }
 
   return { payload, hash: batchHash(sealedBytes) };
+}
+
+/** Seals a compacted CRDT replica snapshot with AES-256-GCM bound to `vaultId`. */
+export async function sealSyncSnapshot<State>(
+  opKey: AESEncryptionKey,
+  vaultId: string,
+  state: State,
+): Promise<Uint8Array> {
+  if (!vaultId) throw new Error("Invalid sync vaultId");
+  const aad = `${SNAPSHOT_AAD_PREFIX}${vaultId}`;
+  const ciphertext = await seal(encodeJson({ v: SNAPSHOT_VERSION, vaultId, state }), opKey, aad);
+  return concatBytes(SNAPSHOT_MAGIC, Uint8Array.of(SNAPSHOT_VERSION), ciphertext);
+}
+
+/** Opens and validates a compacted CRDT replica snapshot bound to `vaultId`. */
+export async function openSyncSnapshot<State>(
+  opKey: AESEncryptionKey,
+  vaultId: string,
+  sealedBytes: Uint8Array,
+): Promise<State> {
+  if (sealedBytes.length <= SNAPSHOT_MAGIC.length + 1) throw new Error("Truncated sync snapshot");
+  for (let i = 0; i < SNAPSHOT_MAGIC.length; i++) {
+    if (sealedBytes[i] !== SNAPSHOT_MAGIC[i]) throw new Error("Not a Cloakpix sync snapshot");
+  }
+  const version = sealedBytes[SNAPSHOT_MAGIC.length];
+  if (version !== SNAPSHOT_VERSION) throw new Error(`Unsupported sync snapshot version: ${version}`);
+  const aad = `${SNAPSHOT_AAD_PREFIX}${vaultId}`;
+  const plaintext = await open(sealedBytes.subarray(SNAPSHOT_MAGIC.length + 1), opKey, aad);
+  const parsed = decodeJson<{ v: number; vaultId: string; state: State }>(plaintext);
+  if (parsed.v !== SNAPSHOT_VERSION || parsed.vaultId !== vaultId || !parsed.state) {
+    throw new Error("Sync snapshot metadata mismatch");
+  }
+  return parsed.state;
 }
 
 /** Seals a pairing offer (master key + sync vault id) to the joining device's ephemeral X-Wing public key. */
