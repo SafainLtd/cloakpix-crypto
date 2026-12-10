@@ -817,10 +817,15 @@ export async function writeThumbnail(locator: string, itemKey: ItemKey, id: stri
   await writeBytesAtomic(file, concat(new Uint8Array(THUMB_MAGIC), u32(itemKey.wrapped.length), itemKey.wrapped, sealed));
 }
 
-export async function readThumbnail(locator: string, master: AESEncryptionKey, id: string): Promise<Uint8Array | null> {
+/**
+ * Decrypts an item's thumbnail JPEG. Once `signal` is aborted, the master key isn't used again: the read stops with
+ * CancelledError at its next step (a key read after the caller's vault closed would cache that key's bytes again).
+ */
+export async function readThumbnail(locator: string, master: AESEncryptionKey, id: string, signal?: AbortSignal): Promise<Uint8Array | null> {
   const file = new File(vaultDir(locator), "t", id);
   if (!file.exists) return null;
   const bytes = await file.bytes();
+  if (signal?.aborted) throw new CancelledError();
   if (startsWith(bytes, THUMB_MAGIC)) {
     try {
       // slice() copies, so the native side never gets a view with an offset into a larger buffer.
@@ -834,6 +839,7 @@ export async function readThumbnail(locator: string, master: AESEncryptionKey, i
     } catch (error) {
       // Stopped by a lock: don't read the master key again after it.
       if (isKeyForgottenError(error)) throw error;
+      if (signal?.aborted) throw new CancelledError();
       // A thumbnail from before per-item keys whose random nonce happens to start with "CPT2".
     }
   }

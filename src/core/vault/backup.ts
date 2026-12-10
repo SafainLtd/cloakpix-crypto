@@ -65,6 +65,12 @@ export interface BackupFolderTransport {
 
 export type Progress = (done: number, total: number) => void;
 
+/**
+ * What writeIncrementalBackup put in the folder, for checkFolderBackup: the header and sealed manifest as written, and
+ * every file the manifest names, by its path under `files/` and its size.
+ */
+export type FolderBackupWritten = { header: Uint8Array; manifest: Uint8Array; files: { path: string; size: number }[] };
+
 export class BackupFileError extends Error {
   readonly reason: "not-a-backup" | "newer" | "damaged" | "cancelled";
   constructor(reason: BackupFileError["reason"]) {
@@ -305,7 +311,7 @@ export async function writeIncrementalBackup(
   key: BackupKeyInfo,
   transport: BackupFolderTransport,
   { onProgress, keepGoing }: { onProgress?: Progress; keepGoing: () => boolean },
-): Promise<{ uploadedFiles: number; skippedFiles: number; totalBytes: number }> {
+): Promise<{ uploadedFiles: number; skippedFiles: number; totalBytes: number; written: FolderBackupWritten }> {
   const root = vaultFolder(locator);
   const files = await filesToCopy(root);
 
@@ -433,7 +439,8 @@ export async function writeIncrementalBackup(
     wrap: key.wrap,
     totalBytes: finalTotalBytes,
   };
-  await transport.writeAtomic(FOLDER_BACKUP_HEADER, ascii(asciiJson(header)));
+  const headerBytes = ascii(asciiJson(header));
+  await transport.writeAtomic(FOLDER_BACKUP_HEADER, headerBytes);
   await transport.writeAtomic(FOLDER_BACKUP_MANIFEST, sealedManifest);
   onProgress?.(Math.max(1, workTotal), Math.max(1, workTotal));
 
@@ -445,7 +452,49 @@ export async function writeIncrementalBackup(
     }
   }
 
-  return { uploadedFiles, skippedFiles, totalBytes: finalTotalBytes };
+  const written: FolderBackupWritten = {
+    header: headerBytes,
+    manifest: sealedManifest,
+    files: manifest.files.map(({ p, n, r }) => ({ path: r ?? p, size: n })),
+  };
+  return { uploadedFiles, skippedFiles, totalBytes: finalTotalBytes, written };
+}
+
+/**
+ * Looks a finished incremental backup up again the way a restore does, by name, through `transport`. Pass a new
+ * transport, so that nothing is answered from what the writer cached. `header.json` and `manifest.enc` must read back
+ * exactly as written (so the manifest found is this run's, sealed with this vault's key), and every file the manifest
+ * names must be listed under its name in its folder, at its size where the listing gives one. Throws BackupFileError:
+ * "damaged" if anything isn't found or differs, "cancelled" once `keepGoing` turns false.
+ */
+export async function checkFolderBackup(transport: BackupFolderTransport, written: FolderBackupWritten, keepGoing: () => boolean): Promise<void> {
+  const sameBytes = (a: Uint8Array | null, b: Uint8Array) => a !== null && a.length === b.length && a.every((v, i) => v === b[i]);
+  for (const [name, bytes] of [[FOLDER_BACKUP_HEADER, written.header], [FOLDER_BACKUP_MANIFEST, written.manifest]] as const) {
+    const found = await transport.read(name).catch(() => null);
+    if (!keepGoing()) throw new BackupFileError("cancelled");
+    if (!sameBytes(found, bytes)) throw new BackupFileError("damaged");
+  }
+  const byFolder = new Map<string, { name: string; size: number }[]>();
+  for (const { path, size } of written.files) {
+    const remote = `files/${path}`;
+    const slash = remote.lastIndexOf("/");
+    const folder = remote.slice(0, slash);
+    const file = { name: remote.slice(slash + 1), size };
+    const inFolder = byFolder.get(folder);
+    if (inFolder) inFolder.push(file);
+    else byFolder.set(folder, [file]);
+  }
+  for (const [folder, files] of byFolder) {
+    const listed = await transport.list(folder).catch(() => null);
+    if (!keepGoing()) throw new BackupFileError("cancelled");
+    if (!listed) throw new BackupFileError("damaged");
+    const sizes = new Map(listed.filter((entry) => !entry.isDirectory).map((entry) => [entry.name, entry.size]));
+    for (const { name, size } of files) {
+      if (!sizes.has(name)) throw new BackupFileError("damaged");
+      const listedSize = sizes.get(name);
+      if (listedSize !== undefined && listedSize !== size) throw new BackupFileError("damaged");
+    }
+  }
 }
 
 /** Reads and validates an incremental v2 folder backup's `header.json`. */

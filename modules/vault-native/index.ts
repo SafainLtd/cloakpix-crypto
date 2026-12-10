@@ -227,6 +227,14 @@ export async function nativeDecryptThumbnailImage(
   return VaultNative.decryptThumbnailImage(sourceUri, masterKey, itemId);
 }
 
+/**
+ * True when this build can decode a thumbnail at a requested short side (decryptThumbnailImageSized). Without it,
+ * nativeDecryptThumbnailImage decodes thumbnails as stored whatever size is asked for.
+ */
+export function canDecodeThumbnailsAtSize(): boolean {
+  return typeof VaultNative?.decryptThumbnailImageSized === "function";
+}
+
 /** Opens a zero-disk random-access streaming video reader for an encrypted CPX2/CPX1 file. */
 export async function nativeOpenVideoStream(
   sourceUri: string,
