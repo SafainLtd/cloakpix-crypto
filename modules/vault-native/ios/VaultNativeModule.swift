@@ -11,9 +11,9 @@ import ExpoVideo
  - `argon2id`: the passcode key derivation (src/core/crypto/keys.ts), using the Argon2 C code in
    ../cpp/argon2 (with ARM64 NEON acceleration). Each lane runs on its own thread.
  - `hardwareKeyLevel` / `hardwareKeyMix`: the passcode's Secure Enclave step (HardwareKey.swift).
- - Chunked AES-256-GCM file encryption/decryption, in-memory thumbnail creation/decoding, and
-   zero-disk streaming video playback on prioritized dedicated queues (VaultCrypto.swift,
-   VaultVideoStream.swift).
+ - Chunked AES-256-GCM file encryption/decryption, a read-back check that writes nothing, in-memory
+   thumbnail creation/decoding, and zero-disk streaming video playback on prioritized dedicated queues
+   (VaultCrypto.swift, VaultVideoStream.swift).
  - `excludeFromBackup`: keeps the vault's folders out of iCloud and computer backups.
  - `imageHasLocation` / `videoHasLocation` / `removeImageLocation`: location in copies leaving the
    vault (LocationRemover.swift).
@@ -157,6 +157,23 @@ public class VaultNativeModule: Module {
     }
     .runOnQueue(workerQueue)
 
+    // Reads an item file back without writing anything (VaultCrypto.checkFile). Resolves true, or rejects.
+    AsyncFunction("checkFile") { (sourceUri: String, masterKey: Data, itemId: String, plainSize: Double, full: Bool, opId: String?) throws -> Bool in
+      guard plainSize >= 0, plainSize == plainSize.rounded(), plainSize < 9.0e15 else {
+        throw VaultCryptoException("Damaged Cloakpix file")
+      }
+      try VaultCrypto.checkFile(
+        sourceURL: try fileURL(sourceUri),
+        masterKeyData: masterKey,
+        itemId: itemId,
+        plainSize: Int64(plainSize),
+        full: full,
+        opId: opId
+      )
+      return true
+    }
+    .runOnQueue(workerQueue)
+
     AsyncFunction("createEncryptedThumbnail") { (sourceUri: String, destUri: String, masterKey: Data, itemId: String, itemKey: Data, wrappedKey: Data, maxShortSide: Int, quality: Double) throws -> Bool in
       try VaultCrypto.createEncryptedThumbnail(
         sourceURL: try fileURL(sourceUri),
@@ -176,6 +193,19 @@ public class VaultNativeModule: Module {
         sourceURL: try fileURL(sourceUri),
         masterKeyData: masterKey,
         itemId: itemId
+      )
+    }
+    .runOnQueue(interactiveQueue)
+
+    // The same, decoded with its short side at `maxShortSide` pixels when the stored JPEG is bigger than that. Its own
+    // function, not a fourth argument: a binary without it then has no such function (JS checks for it) instead of
+    // rejecting every call that passes four arguments to `decryptThumbnailImage`.
+    AsyncFunction("decryptThumbnailImageSized") { (sourceUri: String, masterKey: Data, itemId: String, maxShortSide: Int) throws -> VaultImageRef? in
+      try VaultCrypto.decryptThumbnailImage(
+        sourceURL: try fileURL(sourceUri),
+        masterKeyData: masterKey,
+        itemId: itemId,
+        maxShortSide: maxShortSide
       )
     }
     .runOnQueue(interactiveQueue)

@@ -26,6 +26,7 @@ type VaultNativeModule = {
   ): Promise<number>;
   decryptFile?(sourceUri: string, destUri: string, masterKey: Uint8Array, itemId: string, opId: string | null): Promise<void>;
   decryptFileBackground?(sourceUri: string, destUri: string, masterKey: Uint8Array, itemId: string, opId: string | null): Promise<void>;
+  checkFile?(sourceUri: string, masterKey: Uint8Array, itemId: string, plainSize: number, full: boolean, opId: string | null): Promise<boolean>;
   createEncryptedThumbnail?(
     sourceUri: string,
     destUri: string,
@@ -37,6 +38,7 @@ type VaultNativeModule = {
     quality: number,
   ): Promise<boolean>;
   decryptThumbnailImage?(sourceUri: string, masterKey: Uint8Array, itemId: string): Promise<NativeImageRef | null>;
+  decryptThumbnailImageSized?(sourceUri: string, masterKey: Uint8Array, itemId: string, maxShortSide: number): Promise<NativeImageRef | null>;
   openVideoStream?(sourceUri: string, masterKey: Uint8Array, itemId: string, ext: string): Promise<NativeVideoStream | null>;
   closeVideoStream?(streamId: string): void;
   closeAllVideoStreams?(): void;
@@ -129,7 +131,10 @@ export async function nativeOpenBytes(combined: Uint8Array, key: Uint8Array, con
   return VaultNative.openBytes(combined, key, context);
 }
 
-/** Native chunked CPX2 file encryption on the background worker pool. Returns plaintext byte count, or null if unavailable. */
+/**
+ * Native chunked CPX2 file encryption on the background worker pool. Returns the plaintext bytes it read and sealed
+ * (it rejects "Source ended early" if the source holds fewer than its size said), or null if unavailable.
+ */
 export async function nativeEncryptFile(
   sourceUri: string,
   destUri: string,
@@ -158,6 +163,23 @@ export async function nativeDecryptFile(
   return true;
 }
 
+/**
+ * Reads an item's CPX2 file back natively without writing anything: its wrapped key must open for `itemId`, its
+ * length must match `plainSize` bytes in 1 MB chunks, and every chunk (`full`) or the first and last must open.
+ * Resolves true when it does; rejects when it doesn't. Null where the call isn't built in.
+ */
+export async function nativeCheckFile(
+  sourceUri: string,
+  masterKey: Uint8Array,
+  itemId: string,
+  plainSize: number,
+  full: boolean,
+  opId: string | null = null,
+): Promise<boolean | null> {
+  if (!VaultNative?.checkFile) return null;
+  return VaultNative.checkFile(sourceUri, masterKey, itemId, plainSize, full, opId);
+}
+
 /** Generates and encrypts a CPT2 thumbnail entirely in memory without writing a plaintext JPEG to disk. */
 export async function nativeCreateEncryptedThumbnail(
   sourceUri: string,
@@ -173,13 +195,35 @@ export async function nativeCreateEncryptedThumbnail(
   return VaultNative.createEncryptedThumbnail(sourceUri, destUri, masterKey, itemId, itemKey, wrappedKey, maxShortSide, quality);
 }
 
-/** Decrypts a CPT2/CPT1 thumbnail directly into a native image SharedRef (UIImage / Bitmap) for expo-image. */
+/**
+ * The largest short side passed to the sized decode. Stored thumbnails are far smaller, and anything at or above their
+ * size decodes as stored, so this changes nothing for real sizes. It keeps absurd values out of the native Int: Swift
+ * traps (ends the app) converting a number above Int.max.
+ */
+const MAX_THUMBNAIL_SHORT_SIDE = 16384;
+
+/**
+ * Decrypts a CPT2/CPT1 thumbnail directly into a native image SharedRef (UIImage / Bitmap) for expo-image. With
+ * `maxShortSide` (pixels), it's decoded with its short side at that size (iOS: or one pixel over) when the stored image
+ * is bigger and the build has the sized decode (ImageIO downsampling on iOS, inSampleSize and a scale on Android);
+ * otherwise as stored. Sizes are rounded up to whole pixels and capped at MAX_THUMBNAIL_SHORT_SIDE. Undefined where
+ * native decoding isn't available.
+ */
 export async function nativeDecryptThumbnailImage(
   sourceUri: string,
   masterKey: Uint8Array,
   itemId: string,
+  maxShortSide?: number,
 ): Promise<NativeImageRef | null | undefined> {
+  const side =
+    maxShortSide !== undefined && Number.isFinite(maxShortSide) && maxShortSide > 0
+      ? Math.min(Math.ceil(maxShortSide), MAX_THUMBNAIL_SHORT_SIDE)
+      : 0;
+  if (side > 0 && typeof VaultNative?.decryptThumbnailImageSized === "function") {
+    return VaultNative.decryptThumbnailImageSized(sourceUri, masterKey, itemId, side);
+  }
   if (!VaultNative?.decryptThumbnailImage) return undefined;
+  // Never a fourth argument: Expo rejects calls with more arguments than the native function takes.
   return VaultNative.decryptThumbnailImage(sourceUri, masterKey, itemId);
 }
 

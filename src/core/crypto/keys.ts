@@ -11,11 +11,37 @@ import { argon2id, deleteHardwareKey, hardwareKeyLevel, hardwareKeyMix, nativeOp
 // expo-crypto's shared AsyncFunctionQueue. Wiped on vault lock via forgetAllKeyBytes().
 let cachedRawKeys = new WeakMap<AESEncryptionKey, Uint8Array>();
 const activeRawKeys = new Set<Uint8Array>();
+// Incremented by forgetAllKeyBytes(). A read of a key's bytes that was still waiting when the cache was wiped finds a
+// different epoch when it resumes: it zeroes what it read and throws instead of caching it, so no raw key read before
+// a lock is cached after it.
+let keyEpoch = 0;
+
+/**
+ * Thrown when forgetAllKeyBytes() (a lock or wipe) ran while a key's raw bytes were being read. The caller's work
+ * stops; nothing was cached. Treated as a cancellation (`isCancelledError` in src/core/vault/store.ts).
+ */
+export class KeyForgottenError extends Error {
+  constructor() {
+    super("Key bytes were wiped while being read");
+    this.name = "KeyForgottenError";
+  }
+}
 
 export async function rawKeyBytes(key: AESEncryptionKey): Promise<Uint8Array> {
   const existing = cachedRawKeys.get(key);
   if (existing) return existing;
+  const epoch = keyEpoch;
   const raw = (await key.bytes()) as Uint8Array;
+  if (epoch !== keyEpoch) {
+    raw.fill(0);
+    throw new KeyForgottenError();
+  }
+  // Two reads of the same key can overlap. Keep one copy, so forgetKeyBytes(key) zeroes every copy handed out.
+  const cached = cachedRawKeys.get(key);
+  if (cached) {
+    raw.fill(0);
+    return cached;
+  }
   cachedRawKeys.set(key, raw);
   activeRawKeys.add(raw);
   return raw;
@@ -32,8 +58,12 @@ export function forgetKeyBytes(key: AESEncryptionKey | null | undefined): void {
   }
 }
 
-/** Zeroes and discards all cached raw AES key bytes. Call when locking or wiping a vault. */
+/**
+ * Zeroes and discards all cached raw AES key bytes, and makes every read of a key's bytes still in flight throw
+ * KeyForgottenError instead of caching. Call only when locking or wiping a vault.
+ */
 export function forgetAllKeyBytes(): void {
+  keyEpoch++;
   for (const raw of activeRawKeys) raw.fill(0);
   activeRawKeys.clear();
   cachedRawKeys = new WeakMap();
@@ -204,8 +234,13 @@ export async function newMasterKey() {
 export type ItemKey = { key: AESEncryptionKey; wrapped: Uint8Array };
 
 export async function newItemKey(master: AESEncryptionKey, itemId: string): Promise<ItemKey> {
+  const epoch = keyEpoch;
   const key = await AESEncryptionKey.generate();
   const raw = (await key.bytes()) as Uint8Array;
+  if (epoch !== keyEpoch) {
+    raw.fill(0);
+    throw new KeyForgottenError();
+  }
   const copy = raw.slice();
   cachedRawKeys.set(key, copy);
   activeRawKeys.add(copy);
@@ -309,6 +344,15 @@ export async function duressRecordKey(master: AESEncryptionKey) {
  */
 export async function biometricTag(master: AESEncryptionKey) {
   return bytesToHex(await fromMasterKey(master, "face-id-tag", 16));
+}
+
+/**
+ * Recognises a vault again after it locks, without keeping its key or its folder name (128 bits, hex): an import
+ * cut short by locking (src/features/vault/import.ts) carries on only in the vault with the same tag. One-way, the
+ * same across passcode changes, and held in memory only: never written to disk, the Keychain or the network.
+ */
+export async function vaultMatchTag(master: AESEncryptionKey) {
+  return bytesToHex(await fromMasterKey(master, "vault-match-tag", 16));
 }
 
 /**

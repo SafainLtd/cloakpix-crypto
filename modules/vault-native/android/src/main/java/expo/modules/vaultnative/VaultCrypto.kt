@@ -11,9 +11,11 @@ import expo.modules.kotlin.AppContext
 import expo.modules.kotlin.exception.CodedException
 import expo.modules.kotlin.sharedobjects.SharedRef
 import java.io.ByteArrayOutputStream
+import java.io.EOFException
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.SecureRandom
@@ -26,6 +28,7 @@ import javax.crypto.spec.SecretKeySpec
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 class VaultImageRef(ref: Bitmap, appContext: AppContext) : SharedRef<Bitmap>(ref, appContext) {
   override val nativeRefType: String = "image"
@@ -221,6 +224,7 @@ internal object VaultCrypto {
       val tmp = File(parent, ".tmp-$itemId-${UUID.randomUUID()}")
 
       val buffer = ByteArray(CHUNK_SIZE)
+      var offset = 0L
       try {
         FileInputStream(source).use { input ->
           FileOutputStream(tmp).use { output ->
@@ -228,11 +232,13 @@ internal object VaultCrypto {
             output.write(u32LE(wrappedKey.size))
             output.write(wrappedKey)
 
-            var offset = 0L
             var index = 0
             do {
               if (VaultCancellation.isCancelled(opId, startEpoch)) throw CodedException("ERR_CANCELLED", "Operation cancelled", null)
               val read = readUpTo(input, buffer, CHUNK_SIZE)
+              // The source holds fewer bytes than its size said (it shrank, or a copy was cut short): stop rather
+              // than seal empty chunks for ever.
+              if (read == 0 && offset < totalSize) throw CodedException("ERR_CRYPTO", "Source ended early", null)
               offset += read.toLong()
               val last = offset >= totalSize
               val sealed = sealSlice(buffer, read, itemKey, "$itemId:$index:${if (last) 1 else 0}")
@@ -247,7 +253,8 @@ internal object VaultCrypto {
         }
         if (VaultCancellation.isCancelled(opId, startEpoch)) throw CodedException("ERR_CANCELLED", "Operation cancelled", null)
         moveAtomic(tmp, dest)
-        return totalSize
+        // The plaintext bytes actually read and sealed, not the size reported before reading.
+        return offset
       } catch (e: Exception) {
         tmp.delete()
         throw e
@@ -325,6 +332,82 @@ internal object VaultCrypto {
     }
   }
 
+  /**
+   * Reads a CPX2 item file back without writing anything, and throws unless it holds exactly [plainSize] plaintext
+   * bytes that open with the item's own key:
+   * 1. the wrapped key at its start opens with the master key for [itemId] (a file belonging to another item doesn't);
+   * 2. the file's length is exactly what [plainSize] bytes make in 1 MB chunks (a missing, extra or short chunk fails);
+   * 3. every chunk ([full]), or only the first and the last, opens with its position and last-chunk flag.
+   * Plaintext is zeroed after each chunk. CPX1 files never pass.
+   */
+  fun checkFile(
+    source: File,
+    masterKeyBytes: ByteArray,
+    itemId: String,
+    plainSize: Long,
+    full: Boolean,
+    opId: String?
+  ) {
+    val startEpoch = VaultCancellation.currentEpoch()
+    try {
+      if (VaultCancellation.isCancelled(opId, startEpoch)) throw CodedException("ERR_CANCELLED", "Operation cancelled", null)
+      if (plainSize < 0) throw CodedException("ERR_CRYPTO", "Damaged Cloakpix file", null)
+      val masterKey = keySpec(masterKeyBytes)
+      if (!source.isFile) throw CodedException("ERR_CRYPTO", "Missing Cloakpix file", null)
+      try {
+        RandomAccessFile(source, "r").use { file ->
+          val fileSize = file.length()
+          val magic = ByteArray(4)
+          file.readFully(magic)
+          if (!magic.contentEquals(MAGIC_CPX2)) throw CodedException("ERR_CRYPTO", "Not a Cloakpix file", null)
+          val lenBytes = ByteArray(4)
+          file.readFully(lenBytes)
+          val wrappedLen = readU32LE(lenBytes).toInt()
+          if (wrappedLen < 28 || wrappedLen > 256) throw CodedException("ERR_CRYPTO", "Damaged Cloakpix file", null)
+          val wrapped = ByteArray(wrappedLen)
+          file.readFully(wrapped)
+          val rawKey = open(wrapped, masterKey, "item-key:$itemId")
+          val fileKey = try {
+            keySpec(rawKey)
+          } finally {
+            rawKey.fill(0)
+          }
+
+          val chunk = CHUNK_SIZE.toLong()
+          val count = max(1L, (plainSize + chunk - 1) / chunk)
+          val lastPlain = plainSize - (count - 1) * chunk
+          val header = 8L + wrappedLen
+          val expected = header + (count - 1) * CHUNK_STRIDE.toLong() + lastPlain + CHUNK_OVERHEAD.toLong()
+          if (fileSize != expected) throw CodedException("ERR_CRYPTO", "Damaged Cloakpix file", null)
+
+          val indices: List<Long> = if (full) (0L until count).toList() else if (count == 1L) listOf(0L) else listOf(0L, count - 1)
+          val chunkLen = ByteArray(4)
+          for (index in indices) {
+            if (VaultCancellation.isCancelled(opId, startEpoch)) throw CodedException("ERR_CANCELLED", "Operation cancelled", null)
+            val last = index == count - 1
+            val plainLength = (if (last) lastPlain else chunk).toInt()
+            file.seek(header + index * CHUNK_STRIDE.toLong())
+            file.readFully(chunkLen)
+            if (readU32LE(chunkLen) != plainLength.toLong() + 28) throw CodedException("ERR_CRYPTO", "Damaged Cloakpix file", null)
+            val sealed = ByteArray(plainLength + 28)
+            file.readFully(sealed)
+            val plain = open(sealed, fileKey, "$itemId:$index:${if (last) 1 else 0}")
+            try {
+              if (plain.size != plainLength) throw CodedException("ERR_CRYPTO", "Damaged Cloakpix file", null)
+            } finally {
+              plain.fill(0)
+            }
+          }
+          if (VaultCancellation.isCancelled(opId, startEpoch)) throw CodedException("ERR_CANCELLED", "Operation cancelled", null)
+        }
+      } catch (e: EOFException) {
+        throw CodedException("ERR_CRYPTO", "Truncated Cloakpix file", null)
+      }
+    } finally {
+      VaultCancellation.clear(opId)
+    }
+  }
+
   fun createEncryptedThumbnail(
     source: File,
     dest: File,
@@ -391,11 +474,17 @@ internal object VaultCrypto {
     }
   }
 
+  /**
+   * Decrypts a CPT2/CPT1 thumbnail into a decoded Bitmap. With [maxShortSide] above 0, a JPEG whose short side is
+   * longer than that is decoded with its short side at [maxShortSide] px; one already that small or smaller, or with
+   * [maxShortSide] 0, is decoded as stored. Never scaled up.
+   */
   fun decryptThumbnailImage(
     source: File,
     masterKeyBytes: ByteArray,
     itemId: String,
-    appContext: AppContext
+    appContext: AppContext,
+    maxShortSide: Int = 0
   ): VaultImageRef? {
     if (!source.exists()) return null
     val masterKey = keySpec(masterKeyBytes)
@@ -421,11 +510,38 @@ internal object VaultCrypto {
       open(bytes, masterKey, "thumb:$itemId")
     }
 
-    val bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
+    val bitmap = (if (maxShortSide > 0) decodeDownsampled(jpeg, maxShortSide) else null)
+      ?: BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
       ?: throw CodedException("ERR_DECODE", "Failed to decode thumbnail image", null)
     // Starts the bitmap's upload to the GPU now, on the render thread, rather than in the first frame that draws it.
     bitmap.prepareToDraw()
     return VaultImageRef(bitmap, appContext)
+  }
+
+  /**
+   * Decodes a JPEG with its short side at [maxShortSide] px: the largest power-of-two inSampleSize that stays at or
+   * above it (the decoder skips the rest of the pixels), then an exact filtered scale. Null when the JPEG's short side
+   * is already [maxShortSide] or less, or it can't be decoded: the caller decodes it as stored.
+   */
+  private fun decodeDownsampled(jpeg: ByteArray, maxShortSide: Int): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
+    val shortSide = min(bounds.outWidth, bounds.outHeight)
+    if (shortSide <= 0 || shortSide <= maxShortSide) return null
+    var sampleSize = 1
+    while (shortSide / (sampleSize * 2) >= maxShortSide) {
+      sampleSize *= 2
+    }
+    val decoded = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, BitmapFactory.Options().apply { inSampleSize = sampleSize })
+      ?: return null
+    val decodedShort = min(decoded.width, decoded.height)
+    if (decodedShort <= maxShortSide) return decoded
+    val scale = maxShortSide.toFloat() / decodedShort.toFloat()
+    val width = max(1, (decoded.width * scale).roundToInt())
+    val height = max(1, (decoded.height * scale).roundToInt())
+    val scaled = Bitmap.createScaledBitmap(decoded, width, height, true)
+    if (scaled !== decoded) decoded.recycle()
+    return scaled
   }
 
   fun listFileNames(dir: File): List<String> {

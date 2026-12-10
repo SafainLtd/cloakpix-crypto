@@ -211,6 +211,11 @@ internal enum VaultCrypto {
         }
         try autoreleasepool {
           let chunk = try input.read(upToCount: chunkSize) ?? Data()
+          // The source holds fewer bytes than its size said (it shrank, or a copy was cut short): stop rather than
+          // seal empty chunks for ever.
+          if chunk.isEmpty && offset < totalSize {
+            throw VaultCryptoException("Source ended early")
+          }
           offset += Int64(chunk.count)
           let last = offset >= totalSize
           let sealed = try seal(chunk, key: itemKey, context: "\(itemId):\(index):\(last ? 1 : 0)")
@@ -231,7 +236,8 @@ internal enum VaultCrypto {
       if rename(tmp.path, destURL.path) != 0 {
         throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
       }
-      return totalSize
+      // The plaintext bytes actually read and sealed, not the size stat reported before reading.
+      return offset
     } catch {
       if !outputClosed { try? output.close() }
       try? input.close()
@@ -341,6 +347,94 @@ internal enum VaultCrypto {
     }
   }
 
+  /**
+   Reads a CPX2 item file back without writing anything, and throws unless it holds exactly `plainSize` plaintext
+   bytes that open with the item's own key:
+   1. the wrapped key at its start opens with the master key for `itemId` (a file belonging to another item doesn't);
+   2. the file's length is exactly what `plainSize` bytes make in 1 MB chunks (a missing, extra or short chunk fails);
+   3. every chunk (`full`), or only the first and the last, opens with its position and last-chunk flag.
+   Plaintext is zeroed after each chunk. CPX1 files never pass.
+   */
+  static func checkFile(
+    sourceURL: URL,
+    masterKeyData: Data,
+    itemId: String,
+    plainSize: Int64,
+    full: Bool,
+    opId: String?
+  ) throws {
+    let startEpoch = VaultCancellation.shared.currentEpoch()
+    defer { VaultCancellation.shared.clear(opId) }
+    if VaultCancellation.shared.isCancelled(opId, since: startEpoch) {
+      throw VaultCancelledException()
+    }
+    guard plainSize >= 0 else {
+      throw VaultCryptoException("Damaged Cloakpix file")
+    }
+
+    let masterKey = try symmetricKey(from: masterKeyData)
+    let attrs = try FileManager.default.attributesOfItem(atPath: sourceURL.path)
+    let fileSize = (attrs[.size] as? NSNumber)?.int64Value ?? -1
+
+    let input = try FileHandle(forReadingFrom: sourceURL)
+    defer { try? input.close() }
+
+    guard let magic = try input.read(upToCount: 4), magic.count == 4, Array(magic) == magicCPX2 else {
+      throw VaultCryptoException("Not a Cloakpix file")
+    }
+    guard let lenBytes = try input.read(upToCount: 4), lenBytes.count == 4 else {
+      throw VaultCryptoException("Truncated Cloakpix file")
+    }
+    let wrappedLen = Int(readU32LE(lenBytes))
+    guard wrappedLen >= 28 && wrappedLen <= 256 else {
+      throw VaultCryptoException("Damaged Cloakpix file")
+    }
+    guard let wrapped = try input.read(upToCount: wrappedLen), wrapped.count == wrappedLen else {
+      throw VaultCryptoException("Truncated Cloakpix file")
+    }
+    var rawKey = try open(wrapped, key: masterKey, context: "item-key:\(itemId)")
+    defer { rawKey.resetBytes(in: 0..<rawKey.count) }
+    let fileKey = try symmetricKey(from: rawKey)
+
+    let chunk = Int64(chunkSize)
+    let count = max(Int64(1), (plainSize + chunk - 1) / chunk)
+    let lastPlain = plainSize - (count - 1) * chunk
+    let header = Int64(8 + wrappedLen)
+    let expected = header + (count - 1) * Int64(chunkStride) + lastPlain + Int64(chunkOverhead)
+    guard fileSize == expected else {
+      throw VaultCryptoException("Damaged Cloakpix file")
+    }
+
+    let indices: [Int64] = full ? Array(0..<count) : (count == 1 ? [0] : [0, count - 1])
+    for index in indices {
+      if VaultCancellation.shared.isCancelled(opId, since: startEpoch) {
+        throw VaultCancelledException()
+      }
+      try autoreleasepool {
+        let last = index == count - 1
+        let plainLength = Int(last ? lastPlain : chunk)
+        try input.seek(toOffset: UInt64(header + index * Int64(chunkStride)))
+        guard let chunkLen = try input.read(upToCount: 4), chunkLen.count == 4 else {
+          throw VaultCryptoException("Truncated Cloakpix file")
+        }
+        guard Int(readU32LE(chunkLen)) == plainLength + 28 else {
+          throw VaultCryptoException("Damaged Cloakpix file")
+        }
+        guard let sealed = try input.read(upToCount: plainLength + 28), sealed.count == plainLength + 28 else {
+          throw VaultCryptoException("Truncated Cloakpix file")
+        }
+        var plain = try open(sealed, key: fileKey, context: "\(itemId):\(index):\(last ? 1 : 0)")
+        defer { plain.resetBytes(in: 0..<plain.count) }
+        guard plain.count == plainLength else {
+          throw VaultCryptoException("Damaged Cloakpix file")
+        }
+      }
+    }
+    if VaultCancellation.shared.isCancelled(opId, since: startEpoch) {
+      throw VaultCancelledException()
+    }
+  }
+
   static func createEncryptedThumbnail(
     sourceURL: URL,
     destURL: URL,
@@ -397,10 +491,16 @@ internal enum VaultCrypto {
     return true
   }
 
+  /**
+   Decrypts a CPT2/CPT1 thumbnail into a decoded image. With `maxShortSide` above 0, a JPEG whose short side is
+   longer than that is decoded with its short side at `maxShortSide` pixels, or one more (ImageIO downsampling sizes
+   the long side); one already that small or smaller, or with `maxShortSide` 0, is decoded as stored. Never scaled up.
+   */
   static func decryptThumbnailImage(
     sourceURL: URL,
     masterKeyData: Data,
-    itemId: String
+    itemId: String,
+    maxShortSide: Int = 0
   ) throws -> VaultImageRef? {
     guard FileManager.default.fileExists(atPath: sourceURL.path) else {
       return nil
@@ -427,12 +527,40 @@ internal enum VaultCrypto {
       jpegData = try open(bytes, key: masterKey, context: "thumb:\(itemId)")
     }
 
+    if maxShortSide > 0, let image = downsampledThumbnail(jpegData, maxShortSide: maxShortSide) {
+      return VaultImageRef(image)
+    }
     guard let image = UIImage(data: jpegData) else {
       throw VaultCryptoException("Failed to decode thumbnail image")
     }
     // UIImage(data:) only reads the JPEG's header: the pixels are decoded when the image is first drawn, on the
     // main thread, while the grid scrolls. Decode them here, on this background queue, instead.
     return VaultImageRef(image.preparingForDisplay() ?? image)
+  }
+
+  /// Decodes a JPEG with its short side at `maxShortSide` pixels, on the calling (background) queue. ImageIO takes the
+  /// long side's size, rounded up here, so the short side can come out one pixel over, never under. Nil when the
+  /// JPEG's short side is already `maxShortSide` or less, or ImageIO can't read it: the caller decodes it as stored.
+  private static func downsampledThumbnail(_ data: Data, maxShortSide: Int) -> UIImage? {
+    guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+          let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+          let w = props[kCGImagePropertyPixelWidth] as? CGFloat,
+          let h = props[kCGImagePropertyPixelHeight] as? CGFloat,
+          w > 0, h > 0, CGFloat(maxShortSide) < min(w, h) else {
+      return nil
+    }
+    let maxPixel = Int(ceil(CGFloat(maxShortSide) * max(w, h) / min(w, h)))
+    let options: [CFString: Any] = [
+      kCGImageSourceCreateThumbnailFromImageAlways: true,
+      kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+      kCGImageSourceCreateThumbnailWithTransform: true,
+      // Decode the pixels now, on this queue, not on the main thread when the image is first drawn.
+      kCGImageSourceShouldCacheImmediately: true,
+    ]
+    guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+      return nil
+    }
+    return UIImage(cgImage: cgImage)
   }
 
   static func listFileNames(at dirURL: URL) -> [String] {

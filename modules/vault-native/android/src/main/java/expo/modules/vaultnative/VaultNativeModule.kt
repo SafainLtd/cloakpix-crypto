@@ -1,10 +1,13 @@
 package expo.modules.vaultnative
 
+import android.content.ComponentCallbacks2
 import android.content.Context
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Process
 import android.os.SystemClock
 import android.provider.Settings
+import com.facebook.react.bridge.ReactContext
 import expo.modules.kotlin.exception.CodedException
 import expo.modules.kotlin.exception.Exceptions
 import expo.modules.kotlin.modules.Module
@@ -19,6 +22,11 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ThreadFactory
 import kotlin.math.max
 import kotlin.math.min
+
+// React Native's AppState "memoryWarning" device event. iOS sends it from RCTAppState; on Android AppState listens on
+// RCTDeviceEventEmitter for the same name, but React Native never sends it there. Sent when Android asks the app to give
+// memory back (VaultNativeModule.isMemoryWarning).
+private const val MEMORY_WARNING_EVENT = "memoryWarning"
 
 /**
  * Native pieces of the vault that JS can't do well. See ios/VaultNativeModule.swift.
@@ -44,6 +52,32 @@ class VaultNativeModule : Module() {
   private val context: Context
     get() = appContext.reactContext ?: throw Exceptions.ReactContextLost()
 
+  // Tells JS (AppState "memoryWarning") when Android asks the app to give memory back. Registered on the application
+  // context while the module exists. See isMemoryWarning for the levels that count.
+  private var memoryCallbacksContext: Context? = null
+  private val memoryCallbacks = object : ComponentCallbacks2 {
+    override fun onTrimMemory(level: Int) {
+      if (isMemoryWarning(level)) sendMemoryWarning()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) = Unit
+
+    // Only called before Android 14, after the trim levels above.
+    @Deprecated("Superseded by onTrimMemory")
+    override fun onLowMemory() {
+      sendMemoryWarning()
+    }
+  }
+
+  // Runs on the main thread: a JS runtime that's going away must not take the app down with it.
+  private fun sendMemoryWarning() {
+    try {
+      val react = appContext.reactContext as? ReactContext ?: return
+      if (react.hasActiveReactInstance()) react.emitDeviceEvent(MEMORY_WARNING_EVENT)
+    } catch (_: Exception) {
+    }
+  }
+
   private val clockBootId: String by lazy {
     try {
       "android-${Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT)}"
@@ -56,7 +90,17 @@ class VaultNativeModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("VaultNative")
 
+    OnCreate {
+      val app = appContext.reactContext?.applicationContext
+      if (app != null) {
+        app.registerComponentCallbacks(memoryCallbacks)
+        memoryCallbacksContext = app
+      }
+    }
+
     OnDestroy {
+      memoryCallbacksContext?.unregisterComponentCallbacks(memoryCallbacks)
+      memoryCallbacksContext = null
       VaultVideoStreamRegistry.closeAll()
       argon2Scope.cancel()
       hardwareKeyScope.cancel()
@@ -135,6 +179,15 @@ class VaultNativeModule : Module() {
       VaultCrypto.decryptFile(fileOf(sourceUri), fileOf(destUri), masterKey, itemId, opId)
     }.runOnQueue(workerScope)
 
+    // Reads an item file back without writing anything (VaultCrypto.checkFile). Resolves true, or rejects.
+    AsyncFunction("checkFile") { sourceUri: String, masterKey: ByteArray, itemId: String, plainSize: Double, full: Boolean, opId: String? ->
+      if (plainSize < 0 || plainSize != Math.floor(plainSize) || plainSize >= 9.0e15) {
+        throw CodedException("ERR_CRYPTO", "Damaged Cloakpix file", null)
+      }
+      VaultCrypto.checkFile(fileOf(sourceUri), masterKey, itemId, plainSize.toLong(), full, opId)
+      true
+    }.runOnQueue(workerScope)
+
     AsyncFunction("createEncryptedThumbnail") { sourceUri: String, destUri: String, masterKey: ByteArray, itemId: String, itemKey: ByteArray, wrappedKey: ByteArray, maxShortSide: Int, quality: Double ->
       VaultCrypto.createEncryptedThumbnail(
         fileOf(sourceUri),
@@ -150,6 +203,13 @@ class VaultNativeModule : Module() {
 
     AsyncFunction("decryptThumbnailImage") { sourceUri: String, masterKey: ByteArray, itemId: String ->
       VaultCrypto.decryptThumbnailImage(fileOf(sourceUri), masterKey, itemId, appContext)
+    }.runOnQueue(interactiveScope)
+
+    // The same, decoded with its short side at maxShortSide px when the stored JPEG is bigger than that. Its own
+    // function, not a fourth argument: a binary without it then has no such function (JS checks for it) instead of
+    // rejecting every call that passes four arguments to decryptThumbnailImage.
+    AsyncFunction("decryptThumbnailImageSized") { sourceUri: String, masterKey: ByteArray, itemId: String, maxShortSide: Int ->
+      VaultCrypto.decryptThumbnailImage(fileOf(sourceUri), masterKey, itemId, appContext, maxShortSide)
     }.runOnQueue(interactiveScope)
 
     AsyncFunction("openVideoStream") { sourceUri: String, masterKey: ByteArray, itemId: String, ext: String ->
@@ -193,6 +253,15 @@ class VaultNativeModule : Module() {
     // fallback here, so the file isn't shared.
     AsyncFunction("removeImageLocation") { _: String -> false }
   }
+
+  /**
+   * The trim levels that mean memory is short: RUNNING_LOW and RUNNING_CRITICAL while the app is on screen (Android 13
+   * and earlier send these), and BACKGROUND and above once it's in the background. UI_HIDDEN only says the app left
+   * the screen, and RUNNING_MODERATE isn't short yet.
+   */
+  @Suppress("DEPRECATION") // The RUNNING_* constants: Android 14 and later no longer send them.
+  private fun isMemoryWarning(level: Int): Boolean =
+    level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW && level != ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
 
   private fun fileOf(uri: String): File {
     val path = if (uri.startsWith("file:")) Uri.parse(uri).path else uri

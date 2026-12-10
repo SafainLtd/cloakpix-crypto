@@ -246,6 +246,8 @@ export async function writeBackup(
     }
 
     await output.writeBytes(u16(0));
+    // A lock during the writes above wiped the cached master key bytes: stop rather than read them again.
+    if (!keepGoing()) throw new BackupFileError("cancelled");
     const sealed = await seal(ascii(asciiJson(manifest)), master, MANIFEST_CONTEXT);
     await output.writeBytes(u32(sealed.length));
     await output.writeBytes(sealed);
@@ -306,11 +308,13 @@ export async function writeIncrementalBackup(
 ): Promise<{ uploadedFiles: number; skippedFiles: number; totalBytes: number }> {
   const root = vaultFolder(locator);
   const files = await filesToCopy(root);
-  const totalBytes = files.reduce((n, { size }) => n + size, 0);
 
   // Read previous sealed manifest (if any) to carry forward verified hashes for unchanged immutable blobs.
   const prevByPath = new Map<string, ManifestEntry>();
   const existingManifestBytes = await transport.read(FOLDER_BACKUP_MANIFEST).catch(() => null);
+  // Checked before each use of the master key that follows an await: a lock during the await has wiped the
+  // cached key bytes, and using the key again would read and cache them after the lock.
+  if (!keepGoing()) throw new BackupFileError("cancelled");
   if (existingManifestBytes) {
     try {
       const prev = JSON.parse(fromAscii(await open(existingManifestBytes, master, MANIFEST_CONTEXT))) as Manifest;
@@ -418,7 +422,10 @@ export async function writeIncrementalBackup(
     keepRemotePaths.delete(p);
     return false;
   });
+  const finalTotalBytes = manifest.files.reduce((n, f) => n + f.n, 0);
   if (!keepGoing()) throw new BackupFileError("cancelled");
+  // Sealed before the header is written, with no await since the check above (see the manifest read).
+  const sealedManifest = await seal(ascii(asciiJson(manifest)), master, MANIFEST_CONTEXT);
   const created = new Date().toISOString().slice(0, 10);
   const header: BackupHeader = {
     v: FOLDER_FORMAT_VERSION,
@@ -426,10 +433,9 @@ export async function writeIncrementalBackup(
     kdf: key.kdf,
     salt: key.salt,
     wrap: key.wrap,
-    totalBytes,
+    totalBytes: finalTotalBytes,
   };
   await transport.writeAtomic(FOLDER_BACKUP_HEADER, ascii(asciiJson(header)));
-  const sealedManifest = await seal(ascii(asciiJson(manifest)), master, MANIFEST_CONTEXT);
   await transport.writeAtomic(FOLDER_BACKUP_MANIFEST, sealedManifest);
   onProgress?.(Math.max(1, workTotal), Math.max(1, workTotal));
 
@@ -441,7 +447,7 @@ export async function writeIncrementalBackup(
     }
   }
 
-  return { uploadedFiles, skippedFiles, totalBytes };
+  return { uploadedFiles, skippedFiles, totalBytes: finalTotalBytes };
 }
 
 /** Reads and validates an incremental v2 folder backup's `header.json`. */

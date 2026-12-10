@@ -50,7 +50,10 @@ published, so keep this README to how the encryption works: business notes go in
    file. That key seals the thumbnail (generated and decrypted directly in memory on the native worker pools) and
    the item's contents in 1 MB chunks. Each chunk is bound to its item, position and "last chunk" flag as
    additional data, so chunks can't be swapped, reordered or cut off. Files written before per-item keys (`CPX1`,
-   sealed with the master key) are still read.
+   sealed with the master key) are still read. Before a photo-library original is deleted after an import, its item
+   is read back without writing anything (`checkFile`, `checkItemFile` in `store.ts`): its key must unwrap for that
+   item's id, the file must be exactly as long as the item's size gives, and its chunks must open (every chunk up to
+   50 MB, else the first and last).
 5. **Recovery phrase.** Twelve words from the BIP-39 English list (~132 bits; vaults created earlier use
    nine words, ~99 bits, and still open), run through Argon2id with the device secret
    (`cloakpix:recovery:v2`, no hardware key), unwrap the master key. Leaving the chip out means the phrase
@@ -79,8 +82,12 @@ published, so keep this README to how the encryption works: business notes go in
    via `modules/vault-native` (`AVAssetResourceLoaderDelegate` on iOS, `ContentProvider` on Android), writing
    zero plaintext to disk (falling back to `Caches/open/` only where streaming isn't available). Full-size
    photo viewing and exported copies live in `Caches/open/` and are deleted on lock, when the viewer or share
-   sheet closes, and on launch; locking also cancels any in-flight native file decrypt/encrypt operations. On
-   iOS, `Caches/open/`, its subfolders and every decrypted file carry `NSFileProtectionComplete`
+   sheet closes, and on launch; locking also cancels any in-flight native file decrypt/encrypt operations and
+   zeroes the raw key bytes cached for native crypto (`forgetAllKeyBytes` in `keys.ts`). A read of a key's bytes
+   still in flight when the vault locks is zeroed when it returns and its work stops, so no key read before a lock
+   is cached after it. An import a lock cuts short keeps no key either: it's matched to its vault again by
+   `vaultMatchTag(master)` (HKDF, `vault-match-tag`, 128 bits), held in memory only, so it carries on only in the
+   vault it came from. On iOS, `Caches/open/`, its subfolders and every decrypted file carry `NSFileProtectionComplete`
    (`protectFileComplete` in `modules/vault-native`), so a copy left by a crash is unreadable while the phone
    is locked. An exported copy keeps the item's name, in a folder of its own. Before it's shared, its location
    is removed in place (unless Remove location when sharing is off); the iOS ImageIO fallback writes its
