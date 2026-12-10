@@ -90,6 +90,12 @@ class VaultNativeModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("VaultNative")
 
+    // The JavaScript class for the decoded images that decryptThumbnailImage returns. On Android, expo-modules-core turns
+    // a returned SharedRef whose class isn't registered into a plain JS object, without the SharedRef prototype.
+    // expo-image only draws a source that is `instanceof SharedRef`; it reads anything else as a source without a URI
+    // and draws nothing. Registered, the ref is a SharedRef subclass in JS, as iOS gives by default.
+    Class(VaultImageRef::class)
+
     OnCreate {
       val app = appContext.reactContext?.applicationContext
       if (app != null) {

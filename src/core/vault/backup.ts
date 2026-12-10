@@ -337,11 +337,9 @@ export async function writeIncrementalBackup(
   }
   if (!keepGoing()) throw new BackupFileError("cancelled");
 
-  const hasRemoteWithSize = (remoteRel: string, size: number) => {
-    if (!remoteFiles.has(remoteRel)) return false;
-    const remoteSize = remoteFiles.get(remoteRel);
-    return remoteSize === undefined || remoteSize === size;
-  };
+  // A listing without a size can't show the file was written in full (a run cut off mid-copy leaves a short file
+  // behind on some providers), so it counts as absent and the file is copied again.
+  const hasRemoteWithSize = (remoteRel: string, size: number) => remoteFiles.get(remoteRel) === size;
 
   // Upload immutable blobs (`b/`, `t/`) BEFORE mutable metadata (`index.enc`, `search.enc`), and store
   // mutable files under hash-versioned `files/meta/<hash16>-<name>` paths. Because the previous committed

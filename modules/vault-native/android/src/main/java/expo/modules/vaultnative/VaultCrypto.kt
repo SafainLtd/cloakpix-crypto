@@ -33,6 +33,10 @@ import kotlin.math.roundToInt
 class VaultImageRef(ref: Bitmap, appContext: AppContext) : SharedRef<Bitmap>(ref, appContext) {
   override val nativeRefType: String = "image"
 
+  // Passed to expo-image as a view prop: a release from JS waits until view updates already queued have been applied,
+  // so a prop update that still names this ref doesn't find it gone.
+  override val releasesAfterPendingViewUpdates: Boolean = true
+
   override fun getAdditionalMemoryPressure(): Int {
     return ref.allocationByteCount
   }
