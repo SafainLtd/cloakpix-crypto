@@ -749,6 +749,11 @@ export type BackupSettings = {
   key: BackupKeyInfo;
   /** Non-zero if the last backup omitted cloud-only synced items that weren't downloaded locally. */
   lastPartialCount?: number;
+  /**
+   * How the last backup was made: into a backup folder, or as a single file handed to the share sheet (which doesn't
+   * report whether it was saved). Absent when unknown: settings from before this was recorded, and a restored vault.
+   */
+  lastBackupVia?: "folder" | "share";
 };
 
 export async function readBackupSettings(locator: string, master: AESEncryptionKey): Promise<BackupSettings | null> {
