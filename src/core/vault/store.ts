@@ -28,6 +28,7 @@ import {
  *   vaults/<locator>/key.json    the master key, wrapped by the passcode-derived key
  *   vaults/<locator>/index.enc   the encrypted list of items and folders (synced vault state)
  *   vaults/<locator>/local.enc   optional: device-local state (backup folder ref, intruder keys, kept originals)
+ *   vaults/<locator>/held.enc    optional: held item ids kept by cleanup even when unlisted (copied into backups)
  *   vaults/<locator>/search.enc  optional: on-device photo search index (labels and OCR text, by item id)
  *   vaults/<locator>/b/<id>      each item's contents: its own key (wrapped), then 1 MB encrypted chunks
  *   vaults/<locator>/t/<id>      each item's thumbnail: the same wrapped key, then the encrypted image
@@ -47,6 +48,7 @@ import {
  */
 
 export const LOCAL_STATE_FILE = "local.enc";
+export const HELD_FILES_FILE = "held.enc";
 export const SEARCH_INDEX_FILE = "search.enc";
 export const SYNC_STATE_FILE = "sync.enc";
 
@@ -367,6 +369,27 @@ export async function readLocalState<T>(locator: string, key: AESEncryptionKey):
   const file = new File(vaultDir(locator), LOCAL_STATE_FILE);
   if (!file.exists) return null;
   const bytes = await open(await file.bytes(), key, "local-state");
+  return JSON.parse(asciiText(bytes)) as T;
+}
+
+/**
+ * Held item ids whose files cleanup keeps even when `index.enc` doesn't list them (and whether the index listed
+ * nothing with no cleanup run since). Sealed with the master key; copied into backups so a restored vault keeps them.
+ * Deleted when empty.
+ */
+export async function writeHeldFiles(locator: string, key: AESEncryptionKey, data: unknown | null) {
+  const file = new File(ensureVaultDir(locator), HELD_FILES_FILE);
+  if (data === null) {
+    if (file.exists) file.delete();
+    return;
+  }
+  await writeBytesAtomic(file, await seal(jsonBytes(data), key, "held-files"));
+}
+
+export async function readHeldFiles<T>(locator: string, key: AESEncryptionKey): Promise<T | null> {
+  const file = new File(vaultDir(locator), HELD_FILES_FILE);
+  if (!file.exists) return null;
+  const bytes = await open(await file.bytes(), key, "held-files");
   return JSON.parse(asciiText(bytes)) as T;
 }
 
@@ -728,6 +751,82 @@ export async function checkItemFile(locator: string, master: AESEncryptionKey, i
     if (options.signal?.aborted) throw new CancelledError();
   } finally {
     if (key) forgetKeyBytes?.(key);
+    input.close();
+  }
+}
+
+/**
+ * Decrypts only the first chunk of an item's content file (`b/<id>`) in memory (zero plaintext on disk),
+ * returning up to `maxBytes` of plaintext along with the exact plaintext byte length computed from the
+ * chunked file size without decrypting remaining chunks. Supports both CPX2 (per-item key) and legacy CPX1.
+ * Throws if the file is missing, truncated, damaged, or fails authentication; zeroes the chunk buffer and
+ * forgets any unwrapped item key before returning.
+ */
+export async function readItemHead(
+  locator: string,
+  master: AESEncryptionKey,
+  id: string,
+  maxBytes = 65536,
+  signal?: AbortSignal,
+): Promise<{ head: Uint8Array; plainBytes: number }> {
+  if (signal?.aborted) throw new CancelledError();
+  const source = new File(vaultDir(locator), "b", id);
+  if (!source.exists) throw new Error("Missing Cloakpix file");
+  const fileSize = source.size;
+  const input = source.open(FileMode.ReadOnly);
+  let unwrappedItemKey: AESEncryptionKey | null = null;
+  try {
+    const magic = await input.readBytes(4);
+    let key: AESEncryptionKey;
+    let header: number;
+    if (magic.length === 4 && startsWith(magic, MAGIC)) {
+      const wrappedLenBytes = await input.readBytes(4);
+      if (wrappedLenBytes.length !== 4) throw new Error("Truncated Cloakpix file");
+      const wrappedLen = readU32(wrappedLenBytes);
+      if (wrappedLen < 28 || wrappedLen > 256) throw new Error("Damaged Cloakpix file");
+      const wrapped = await input.readBytes(wrappedLen);
+      if (wrapped.length !== wrappedLen) throw new Error("Truncated Cloakpix file");
+      key = await unwrapItemKey(wrapped, master, id);
+      unwrappedItemKey = key;
+      header = 8 + wrappedLen;
+    } else if (magic.length === 4 && startsWith(magic, MAGIC_V1)) {
+      key = master;
+      header = 4;
+    } else {
+      throw new Error("Not a Cloakpix file");
+    }
+    if (signal?.aborted) throw new CancelledError();
+
+    const body = fileSize - header;
+    if (body < CHUNK_OVERHEAD) throw new Error("Truncated Cloakpix file");
+
+    const lenBytes = await input.readBytes(4);
+    if (lenBytes.length !== 4) throw new Error("Truncated Cloakpix file");
+    const chunkLen = readU32(lenBytes);
+    if (chunkLen < 28 || chunkLen > CHUNK_SIZE + 28) throw new Error("Damaged Cloakpix file");
+    const sealed = await input.readBytes(chunkLen);
+    if (sealed.length !== chunkLen) throw new Error("Truncated Cloakpix file");
+    const isSingleChunk = (input.offset ?? fileSize) >= fileSize;
+    const plain = await open(sealed, key, `${id}:0:${isSingleChunk ? 1 : 0}`);
+    try {
+      let plainBytes: number;
+      if (isSingleChunk) {
+        plainBytes = plain.length;
+      } else {
+        const stride = CHUNK_SIZE + CHUNK_OVERHEAD;
+        if (plain.length !== CHUNK_SIZE || body <= stride) throw new Error("Damaged Cloakpix file");
+        const fullBeforeLast = Math.floor((body - 1) / stride);
+        const lastBody = body - fullBeforeLast * stride;
+        if (lastBody < CHUNK_OVERHEAD) throw new Error("Truncated Cloakpix file");
+        plainBytes = fullBeforeLast * CHUNK_SIZE + (lastBody - CHUNK_OVERHEAD);
+      }
+      const limit = Math.max(0, Math.min(plain.length, maxBytes));
+      return { head: plain.slice(0, limit), plainBytes };
+    } finally {
+      plain.fill(0);
+    }
+  } finally {
+    if (unwrappedItemKey) forgetKeyBytes?.(unwrappedItemKey);
     input.close();
   }
 }

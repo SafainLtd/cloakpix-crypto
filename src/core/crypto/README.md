@@ -45,7 +45,9 @@ published, so keep this README to how the encryption works: business notes go in
    passcode key in `vaults/<locator>/key.json`, and by the recovery key in `recovery/<locator>.json`.
 4. **Everything encrypted with AES-256-GCM** natively in `modules/vault-native` (CryptoKit on iOS, JCA
    `AES/GCM/NoPadding` on Android; falls back to `expo-crypto` where the native module isn't present). The master
-   key seals the index of items and folders (`index.enc`). Every item gets its **own random 256-bit key**, stored
+   key seals the index of items and folders (`index.enc`), device-local settings (`local.enc`), on-device search
+   metadata (`search.enc`), sync replica state (`sync.enc`), and any held item ids (`held.enc`, deleted when empty
+   and copied into backups). Every item gets its **own random 256-bit key**, stored
    only wrapped by the master key (bound to the item's id) at the start of its content file and its thumbnail
    file. That key seals the thumbnail (generated and decrypted directly in memory on the native worker pools) and
    the item's contents in 1 MB chunks. Each chunk is bound to its item, position and "last chunk" flag as
@@ -53,7 +55,9 @@ published, so keep this README to how the encryption works: business notes go in
    sealed with the master key) are still read. Before a photo-library original is deleted after an import, its item
    is read back without writing anything (`checkFile`, `checkItemFile` in `store.ts`): its key must unwrap for that
    item's id, the file must be exactly as long as the item's size gives, and its chunks must open (every chunk up to
-   50 MB, else the first and last).
+   50 MB, else the first and last). Recovering held files reads only chunk 0 in memory (`readItemHead` in `store.ts`)
+   to inspect file signatures and compute plaintext size without writing anything to disk, zeroing the buffer and
+   forgetting the unwrapped key before returning.
 5. **Recovery phrase.** Twelve words from the BIP-39 English list (~132 bits; vaults created earlier use
    nine words, ~99 bits, and still open), run through Argon2id with the device secret
    (`cloakpix:recovery:v2`, no hardware key), unwrap the master key. Leaving the chip out means the phrase
