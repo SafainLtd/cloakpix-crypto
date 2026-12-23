@@ -641,28 +641,32 @@ export function opSnapshotPath(deviceId: string): string {
  * Writes an authenticated per-device snapshot (`ops/<deviceId>/snapshot.cpxs`) of `state` and deletes
  * this device's older `.cpxo` batches once the log grows past `minBatches`, keeping at least `keepRecent`
  * recent batches intact. Each device only writes inside its own `ops/<deviceId>/` folder, so two devices
- * compacting concurrently can never overwrite each other's snapshot.
+ * compacting concurrently can never overwrite each other's snapshot. With `prune` false it writes the snapshot
+ * and deletes nothing, for while devices that can't read snapshots may still be syncing (they'd stop at the gap).
  */
 export async function compactRemoteLog(
   transport: SyncTransport,
   opKey: AESEncryptionKey,
   vaultId: string,
   state: SyncReplicaState,
-  { minBatches = 50, keepRecent = 10 }: { minBatches?: number; keepRecent?: number } = {},
+  { minBatches = 50, keepRecent = 10, prune = true }: { minBatches?: number; keepRecent?: number; prune?: boolean } = {},
 ): Promise<number> {
   const deviceId = state.clock.node;
   const cursor = state.cursors[deviceId];
   if (!cursor || cursor.seq < minBatches) return 0;
 
-  const files = await transport.list(opDeviceDir(deviceId)).catch(() => [] as RemoteEntry[]);
-  const seqs = files
-    .map((f) => parseBatchSeq(f.name))
-    .filter((n): n is number => n !== null)
-    .sort((a, b) => a - b);
-  const keep = Math.max(1, keepRecent);
-  const cutoff = cursor.seq - keep;
-  const removable = seqs.filter((seq) => seq <= cutoff);
-  if (!removable.length) return 0;
+  let removable: number[] = [];
+  if (prune) {
+    const files = await transport.list(opDeviceDir(deviceId)).catch(() => [] as RemoteEntry[]);
+    const seqs = files
+      .map((f) => parseBatchSeq(f.name))
+      .filter((n): n is number => n !== null)
+      .sort((a, b) => a - b);
+    const keep = Math.max(1, keepRecent);
+    const cutoff = cursor.seq - keep;
+    removable = seqs.filter((seq) => seq <= cutoff);
+    if (!removable.length) return 0;
+  }
 
   // Write this device's authenticated snapshot BEFORE removing any historical batches so readers never see a gap.
   const sealed = await sealSyncSnapshot(opKey, vaultId, state);

@@ -1,7 +1,7 @@
 import { getRandomBytes, type AESEncryptionKey } from "expo-crypto";
 import { Directory, File, FileMode, Paths } from "expo-file-system";
 
-import { bytesToHex, forgetKeyBytes, open, randomId, rawKeyBytes, seal, unwrapItemKey, utf8ToBytes, type ItemKey, type KdfVersion } from "@/core/crypto/keys";
+import { assertLiveKeyBytes, bytesToHex, forgetKeyBytes, open, randomId, rawKeyBytes, seal, unwrapItemKey, utf8ToBytes, type ItemKey, type KdfVersion } from "@/core/crypto/keys";
 import {
   cancelAllNativeOperations,
   cancelNativeOperation,
@@ -432,12 +432,15 @@ export function vaultBlobFile(locator: string, kind: "b" | "t", id: string): Fil
   return new File(vaultDir(locator), kind, id);
 }
 
-/** Ensures `vaults/<locator>/<kind>` exists and atomically moves a downloaded staging file into place as `<id>`. */
+/**
+ * Ensures `vaults/<locator>/<kind>` exists and atomically moves a downloaded staging file into place as `<id>`, done
+ * when this returns (moveSync: File.move is asynchronous, so a caller could report the file installed before it was).
+ */
 export function installDownloadedBlob(locator: string, kind: "b" | "t", id: string, staged: File): void {
   const dir = ensure(new Directory(ensureVaultDir(locator), kind));
   const target = new File(dir, id);
   if (target.exists) target.delete();
-  staged.move(target);
+  staged.moveSync(target);
 }
 
 /** Encodes JSON as UTF-8 bytes directly when TextEncoder is present, skipping the ASCII-escape regex scan. */
@@ -535,6 +538,7 @@ export async function encryptFileInto(
     if (onAbort && options.signal) options.signal.addEventListener("abort", onAbort, { once: true });
     try {
       const [masterRaw, itemRaw] = await Promise.all([rawKeyBytes(options.master), rawKeyBytes(itemKey.key)]);
+      assertLiveKeyBytes(masterRaw, itemRaw);
       const nativeSize = await nativeEncryptFile(sourceUri, dest.uri, masterRaw, id, itemRaw, itemKey.wrapped, opId);
       if (nativeSize !== null) return nativeSize;
     } finally {
@@ -622,6 +626,7 @@ export async function decryptToTemp(
     if (onAbort && options?.signal) options.signal.addEventListener("abort", onAbort, { once: true });
     try {
       const masterRaw = await rawKeyBytes(master);
+      assertLiveKeyBytes(masterRaw);
       const handled = await nativeDecryptFile(source.uri, target.uri, masterRaw, id, opId, options?.background ?? false);
       if (handled) return target.uri;
     } finally {
@@ -702,6 +707,7 @@ export async function checkItemFile(locator: string, master: AESEncryptionKey, i
     try {
       const masterRaw = await rawKeyBytes(master);
       if (options.signal?.aborted) throw new CancelledError();
+      assertLiveKeyBytes(masterRaw);
       const handled = await nativeCheckFile(source.uri, masterRaw, id, plainBytes, options.full, opId);
       // Only an explicit true passes; null means the call isn't built in (the JS path below runs instead).
       if (handled === true) return;
@@ -846,6 +852,7 @@ export async function createEncryptedThumbnailNative(
 ): Promise<boolean> {
   const dest = new File(ensure(new Directory(ensureVaultDir(locator), "t")), id);
   const [masterRaw, itemRaw] = await Promise.all([rawKeyBytes(master), rawKeyBytes(itemKey.key)]);
+  assertLiveKeyBytes(masterRaw, itemRaw);
   const ok = await nativeCreateEncryptedThumbnail(sourceUri, dest.uri, masterRaw, id, itemRaw, itemKey.wrapped, maxShortSide, quality);
   return ok === true;
 }
@@ -863,7 +870,9 @@ export async function readThumbnailImage(
   maxShortSide?: number,
 ): Promise<NativeImageRef | null | undefined> {
   const file = new File(vaultDir(locator), "t", id);
-  return nativeDecryptThumbnailImage(file.uri, await rawKeyBytes(master), id, maxShortSide);
+  const masterRaw = await rawKeyBytes(master);
+  assertLiveKeyBytes(masterRaw);
+  return nativeDecryptThumbnailImage(file.uri, masterRaw, id, maxShortSide);
 }
 
 /** Opens a zero-disk random-access video stream for an encrypted item, or null if unsupported. */
@@ -874,7 +883,9 @@ export async function openVaultVideoStream(
   extension: string,
 ): Promise<NativeVideoStream | null> {
   const file = new File(vaultDir(locator), "b", id);
-  return nativeOpenVideoStream(file.uri, await rawKeyBytes(master), id, extension);
+  const masterRaw = await rawKeyBytes(master);
+  assertLiveKeyBytes(masterRaw);
+  return nativeOpenVideoStream(file.uri, masterRaw, id, extension);
 }
 
 export const closeVaultVideoStream = nativeCloseVideoStream;

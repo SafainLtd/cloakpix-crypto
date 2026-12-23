@@ -47,6 +47,20 @@ export async function rawKeyBytes(key: AESEncryptionKey): Promise<Uint8Array> {
   return raw;
 }
 
+/**
+ * Checks key bytes in the same step as the native call they go to: a key a lock wiped while its caller waited
+ * (forgetKeyBytes zeroes the one shared cached copy in place) throws KeyForgottenError instead of encrypting with
+ * 32 zero bytes, which anyone could undo, or failing to decrypt as if the file were damaged. The native modules copy
+ * the bytes when called, so nothing can zero them after this check.
+ */
+export function assertLiveKeyBytes(...keys: Uint8Array[]): void {
+  for (const raw of keys) {
+    let any = 0;
+    for (let i = 0; i < raw.length; i++) any |= raw[i];
+    if (raw.length === 0 || any === 0) throw new KeyForgottenError();
+  }
+}
+
 /** Zeroes and discards the cached raw bytes for a single key (e.g. a per-item or wrapping key). */
 export function forgetKeyBytes(key: AESEncryptionKey | null | undefined): void {
   if (!key) return;
@@ -264,6 +278,7 @@ export async function unwrapItemKey(wrapped: Uint8Array, master: AESEncryptionKe
 /** AES-256-GCM. Output is nonce ‖ ciphertext ‖ tag. `context` is bound in as additional data. */
 export async function seal(plaintext: Uint8Array, key: AESEncryptionKey, context: string): Promise<Uint8Array> {
   const raw = await rawKeyBytes(key);
+  assertLiveKeyBytes(raw);
   const native = await nativeSealBytes(plaintext, raw, context);
   if (native) return native;
   const sealed = await aesEncryptAsync(plaintext, key, { additionalData: utf8ToBytes(context) });
@@ -273,6 +288,7 @@ export async function seal(plaintext: Uint8Array, key: AESEncryptionKey, context
 /** Throws if the key is wrong or the data was changed. */
 export async function open(combined: Uint8Array, key: AESEncryptionKey, context: string): Promise<Uint8Array> {
   const raw = await rawKeyBytes(key);
+  assertLiveKeyBytes(raw);
   const native = await nativeOpenBytes(combined, raw, context);
   if (native) return native;
   const sealed = AESSealedData.fromCombined(combined);

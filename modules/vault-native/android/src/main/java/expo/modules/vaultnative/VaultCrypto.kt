@@ -25,7 +25,6 @@ import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
-import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -426,11 +425,16 @@ internal object VaultCrypto {
     BitmapFactory.decodeFile(source.path, bounds)
     val rawW = bounds.outWidth
     val rawH = bounds.outHeight
-    if (rawW <= 0 || rawH <= 0) return false
+    if (rawW <= 0 || rawH <= 0 || maxShortSide <= 0) return false
 
-    val shortSide = min(rawW, rawH)
+    // The short side down to maxShortSide and the long side to at most 2048 (or maxShortSide if larger), as on iPhone,
+    // with one scale so the shape stays: capping each side on its own squashed wide panoramas for good. Turning the
+    // picture upright (EXIF) swaps the sides but not which is shorter, so the scale is known before decoding.
+    val longCap = max(maxShortSide, 2048)
+    val scale = min(maxShortSide.toFloat() / min(rawW, rawH).toFloat(), longCap.toFloat() / max(rawW, rawH).toFloat())
+    // Decode at the largest power-of-two reduction that still leaves at least the final size.
     var sampleSize = 1
-    while (shortSide / (sampleSize * 2) >= maxShortSide) {
+    while (scale * sampleSize * 2 <= 1f) {
       sampleSize *= 2
     }
 
@@ -445,11 +449,10 @@ internal object VaultCrypto {
 
       val w = decoded.width
       val h = decoded.height
-      val curShort = min(w, h)
-      val finalBitmap = if (curShort > maxShortSide) {
-        val scale = maxShortSide.toFloat() / curShort.toFloat()
-        val targetW = max(1, min(2048, ceil(w * scale).toInt()))
-        val targetH = max(1, min(2048, ceil(h * scale).toInt()))
+      val left = min(maxShortSide.toFloat() / min(w, h).toFloat(), longCap.toFloat() / max(w, h).toFloat())
+      val finalBitmap = if (left < 1f) {
+        val targetW = max(1, Math.round(w * left))
+        val targetH = max(1, Math.round(h * left))
         Bitmap.createScaledBitmap(decoded, targetW, targetH, true)
       } else {
         decoded
